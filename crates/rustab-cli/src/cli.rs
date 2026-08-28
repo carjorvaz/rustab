@@ -55,6 +55,9 @@ pub enum Command {
         /// Target index in the destination window (`-1` appends)
         #[arg(long, default_value_t = -1, allow_negative_numbers = true)]
         index: i64,
+        /// Diff the source browser's full tab inventory around the move and report changes
+        #[arg(long)]
+        verify: bool,
         /// Tab IDs to move; reads from stdin if none given
         tab_ids: Vec<String>,
     },
@@ -126,6 +129,29 @@ mod tests {
         };
 
         assert_eq!(index, -1);
+        assert_eq!(tab_ids, ["b.123.789"]);
+    }
+
+    #[test]
+    fn move_accepts_verify_flag() {
+        let cli = Cli::try_parse_from([
+            "rustab",
+            "move",
+            "--to-window",
+            "b.123.w.456",
+            "--verify",
+            "b.123.789",
+        ])
+        .expect("move --verify should parse");
+
+        let Command::Move {
+            verify, tab_ids, ..
+        } = cli.command
+        else {
+            panic!("expected move command");
+        };
+
+        assert!(verify);
         assert_eq!(tab_ids, ["b.123.789"]);
     }
 

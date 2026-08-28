@@ -133,6 +133,7 @@ rustab list | grep github | rustab close         # pipe pattern
 rustab move --to-window <window-id> <tab-id>     # move a tab to a window printed by rustab windows
 rustab list | grep YouTube | rustab move --to-window <window-id>
 rustab move --to-tab <tab-id> <tab-id>           # move a tab to the window containing another tab
+rustab move --to-window <window-id> --verify <tab-id>   # move and diff the browser inventory around the move
 rustab activate <tab-id>                         # focus a tab
 rustab open https://example.com                  # open URL in the first responsive browser
 rustab open -b firefox https://x.com             # open in a specific browser
@@ -140,6 +141,8 @@ rustab open --window <window-id> https://example.com
 rustab clients                                   # show connected browsers, mediator PIDs, and sockets
 rustab doctor                                    # diagnose manifests, mediators, and extension support
 ```
+
+`move` and `close` print a `moved N/M` / `closed N/M` receipt plus a per-tab `failed <id>: <error>` line for stale ids (for example, tabs closed concurrently mid-batch). `move --verify` snapshots the inventory around a move, reports tabs that appeared or disappeared, and exits non-zero when a requested tab is missing afterward.
 
 `rustab synced list` is intentionally read-only. Today it supports Orion on macOS and `--archived` is a debugging escape hatch for the newest non-empty backup snapshot.
 

@@ -135,6 +135,51 @@ function state(background) {
   return JSON.parse(JSON.stringify(background.state()));
 }
 
+const STALE = 4242;
+
+function makeTabsApi() {
+  const moves = [];
+  return {
+    moves,
+    async move(tabId, moveInfo) {
+      moves.push({ id: tabId, index: moveInfo.index });
+      if (tabId === STALE) {
+        throw new Error(`No tab with id: ${STALE}.`);
+      }
+      return {
+        id: tabId,
+        title: "t",
+        url: "u",
+        active: false,
+        windowId: 7,
+        index: 0,
+        pinned: false,
+      };
+    },
+    async remove(tabId) {
+      if (tabId === STALE) {
+        throw new Error(`No tab with id: ${STALE}.`);
+      }
+    },
+  };
+}
+
+function movedTabSummary(id) {
+  return {
+    id,
+    title: "t",
+    url: "u",
+    active: false,
+    window_id: 7,
+    index: 0,
+    pinned: false,
+  };
+}
+
+function staleFailure() {
+  return { id: STALE, error: `No tab with id: ${STALE}.` };
+}
+
 test("default API selection throws a clear error when no API is available", () => {
   const { createRustabBackground } = loadCore();
   assert.throws(
@@ -181,6 +226,182 @@ test("invalid request paths send exactly one error response", async () => {
     { id: 1, error: "tab_ids must be a non-empty array" },
     { id: 2, error: "url must be a non-empty string" },
     { id: 3, error: "unknown method: missing_method" },
+  ]);
+});
+
+test("move_tabs continues past a stale id and reports per-item failures", async () => {
+  const core = loadCore({ api: { tabs: makeTabsApi() } });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  port.onMessage.emit({
+    id: 1,
+    method: "move_tabs",
+    params: { tab_ids: [11, STALE, 13], window_id: 7 },
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(messages(port), [
+    {
+      id: 1,
+      result: {
+        ok: true,
+        moved: 2,
+        failed: [staleFailure()],
+        tabs: [movedTabSummary(11), movedTabSummary(13)],
+      },
+    },
+  ]);
+});
+
+test("move_tabs with all valid ids keeps an empty failed list", async () => {
+  const core = loadCore({ api: { tabs: makeTabsApi() } });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  port.onMessage.emit({
+    id: 1,
+    method: "move_tabs",
+    params: { tab_ids: [11, 12, 13], window_id: 7 },
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(messages(port), [
+    {
+      id: 1,
+      result: {
+        ok: true,
+        moved: 3,
+        failed: [],
+        tabs: [movedTabSummary(11), movedTabSummary(12), movedTabSummary(13)],
+      },
+    },
+  ]);
+});
+
+test("move_tabs advances the insertion index per successful move", async () => {
+  const tabsApi = makeTabsApi();
+  const core = loadCore({ api: { tabs: tabsApi } });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  port.onMessage.emit({
+    id: 1,
+    method: "move_tabs",
+    params: { tab_ids: [11, 12, 13], window_id: 7, index: 0 },
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(tabsApi.moves, [
+    { id: 11, index: 0 },
+    { id: 12, index: 1 },
+    { id: 13, index: 2 },
+  ]);
+});
+
+test("move_tabs with no index appends every tab", async () => {
+  const tabsApi = makeTabsApi();
+  const core = loadCore({ api: { tabs: tabsApi } });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  port.onMessage.emit({
+    id: 1,
+    method: "move_tabs",
+    params: { tab_ids: [11, 12, 13], window_id: 7 },
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(tabsApi.moves, [
+    { id: 11, index: -1 },
+    { id: 12, index: -1 },
+    { id: 13, index: -1 },
+  ]);
+});
+
+test("move_tabs failed tab does not consume an insertion index", async () => {
+  const tabsApi = makeTabsApi();
+  const core = loadCore({ api: { tabs: tabsApi } });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  port.onMessage.emit({
+    id: 1,
+    method: "move_tabs",
+    params: { tab_ids: [11, STALE, 13], window_id: 7, index: 0 },
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(tabsApi.moves, [
+    { id: 11, index: 0 },
+    { id: STALE, index: 1 },
+    { id: 13, index: 1 },
+  ]);
+  assert.deepEqual(messages(port), [
+    {
+      id: 1,
+      result: {
+        ok: true,
+        moved: 2,
+        failed: [staleFailure()],
+        tabs: [movedTabSummary(11), movedTabSummary(13)],
+      },
+    },
+  ]);
+});
+
+test("close_tabs continues past a stale id and reports per-item failures", async () => {
+  const core = loadCore({ api: { tabs: makeTabsApi() } });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  port.onMessage.emit({
+    id: 1,
+    method: "close_tabs",
+    params: { tab_ids: [11, STALE] },
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(messages(port), [
+    {
+      id: 1,
+      result: {
+        ok: true,
+        closed: 1,
+        failed: [staleFailure()],
+      },
+    },
+  ]);
+});
+
+test("close_tabs with all valid ids keeps an empty failed list", async () => {
+  const core = loadCore({ api: { tabs: makeTabsApi() } });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  port.onMessage.emit({
+    id: 1,
+    method: "close_tabs",
+    params: { tab_ids: [11, 12, 13] },
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(messages(port), [
+    {
+      id: 1,
+      result: {
+        ok: true,
+        closed: 3,
+        failed: [],
+      },
+    },
   ]);
 });
 

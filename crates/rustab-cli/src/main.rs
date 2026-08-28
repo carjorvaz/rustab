@@ -41,8 +41,18 @@ async fn main() {
             to_window,
             to_tab,
             index,
+            verify,
             tab_ids,
-        } => cmd_move(tab_ids, to_window.as_deref(), to_tab.as_deref(), index).await,
+        } => {
+            cmd_move(
+                tab_ids,
+                to_window.as_deref(),
+                to_tab.as_deref(),
+                index,
+                verify,
+            )
+            .await
+        }
         Command::Activate { tab_id } => cmd_activate(&tab_id).await,
         Command::Open {
             url,
@@ -179,8 +189,12 @@ async fn cmd_close(tab_ids: Vec<String>) -> i32 {
 
     let sockets = discover_sockets(None);
     let mut failed = false;
+    let mut total_closed = 0u64;
+    let mut total_requested = 0u64;
+    let mut close_failures: Vec<(u64, String)> = Vec::new();
 
     for ((prefix, mediator_pid), ids) in &by_socket {
+        total_requested += ids.len() as u64;
         let sock = match resolve_socket(&sockets, prefix, *mediator_pid) {
             Ok(sock) => sock,
             Err(err) => {
@@ -191,13 +205,27 @@ async fn cmd_close(tab_ids: Vec<String>) -> i32 {
         };
 
         let request = RpcRequest::new(CLOSE_TABS_METHOD, json!({"tab_ids": ids}));
-        if let Err(error) = send_rpc::<Value>(sock, &request).await {
-            eprintln!("{} (pid {}): {error}", sock.browser, sock.pid);
-            failed = true;
+        match send_rpc::<Value>(sock, &request).await {
+            Ok(result) => {
+                total_closed += result
+                    .get("closed")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(ids.len() as u64);
+                close_failures.extend(batch_failures(&result));
+            }
+            Err(error) => {
+                eprintln!("{} (pid {}): {error}", sock.browser, sock.pid);
+                failed = true;
+            }
         }
     }
 
-    i32::from(failed)
+    println!("closed {total_closed}/{total_requested}");
+    for (id, error) in &close_failures {
+        eprintln!("failed {id}: {error}");
+    }
+
+    i32::from(failed || !close_failures.is_empty())
 }
 
 fn require_same_browser_instance(
@@ -268,11 +296,87 @@ fn resolve_window_socket<'a>(
     }
 }
 
+/// Extract per-item `{id, error}` failures from a batch move/close result.
+///
+/// Tolerant of older extensions that omit the `failed` field and of malformed
+/// individual entries.
+fn batch_failures(result: &Value) -> Vec<(u64, String)> {
+    result
+        .get("failed")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|failure| {
+            let id = failure.get("id").and_then(Value::as_u64)?;
+            let error = failure.get("error").and_then(Value::as_str)?;
+            Some((id, error.to_string()))
+        })
+        .collect()
+}
+
+/// Diff the browser inventory around a move and print the result.
+///
+/// Returns `true` when verification could not complete (after-list fetch
+/// error) or a requested tab is missing from the after-list.
+async fn verify_move_inventory(
+    sock: &BrowserSocket,
+    before: &[TabInfo],
+    requested_ids: &[u64],
+) -> bool {
+    let after: Vec<TabInfo> =
+        match send_rpc(sock, &RpcRequest::new(LIST_TABS_METHOD, json!({}))).await {
+            Ok(after) => after,
+            Err(error) => {
+                eprintln!("{} (pid {}): {error}", sock.browser, sock.pid);
+                return true;
+            }
+        };
+
+    let (lost, gained) = listing::inventory_delta(before, &after);
+    println!(
+        "verify: inventory {} -> {} (lost {}, gained {})",
+        before.len(),
+        after.len(),
+        lost.len(),
+        gained.len()
+    );
+    let prefix = browser_prefix(&sock.browser);
+    for tab in &lost {
+        eprintln!(
+            "verify: lost {}\t{}\t{}",
+            format_tab_id(prefix, sock.pid, tab.id),
+            tab.title,
+            tab.url
+        );
+    }
+    for tab in &gained {
+        eprintln!(
+            "verify: gained {}\t{}\t{}",
+            format_tab_id(prefix, sock.pid, tab.id),
+            tab.title,
+            tab.url
+        );
+    }
+
+    let after_ids: std::collections::HashSet<u64> = after.iter().map(|tab| tab.id).collect();
+    let missing = requested_ids
+        .iter()
+        .filter(|id| !after_ids.contains(*id))
+        .count();
+    if missing > 0 {
+        eprintln!("verify: {missing} requested tab(s) missing after move");
+        return true;
+    }
+
+    false
+}
+
 async fn cmd_move(
     tab_ids: Vec<String>,
     to_window: Option<&str>,
     to_tab: Option<&str>,
     index: i64,
+    verify: bool,
 ) -> i32 {
     if let Err(error) = validate_move_index(index) {
         eprintln!("{error}");
@@ -334,6 +438,20 @@ async fn cmd_move(
                 return 1;
             }
         };
+    let before: Vec<TabInfo> = if verify {
+        match send_rpc(source_socket, &RpcRequest::new(LIST_TABS_METHOD, json!({}))).await {
+            Ok(tabs) => tabs,
+            Err(error) => {
+                eprintln!(
+                    "{} (pid {}): {error}",
+                    source_socket.browser, source_socket.pid
+                );
+                return 1;
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let request = RpcRequest::new(
         MOVE_TABS_METHOD,
@@ -345,12 +463,32 @@ async fn cmd_move(
     );
 
     match send_rpc::<Value>(source_socket, &request).await {
-        Ok(_) => 0,
+        Ok(result) => {
+            let moved = result
+                .get("moved")
+                .and_then(Value::as_u64)
+                .unwrap_or(raw_tab_ids.len() as u64);
+            let failures = batch_failures(&result);
+
+            println!("moved {moved}/{}", raw_tab_ids.len());
+            for (id, error) in &failures {
+                eprintln!("failed {id}: {error}");
+            }
+
+            let mut code = i32::from(!failures.is_empty());
+            if verify && verify_move_inventory(source_socket, &before, &raw_tab_ids).await {
+                code = 1;
+            }
+            code
+        }
         Err(error) => {
             eprintln!(
                 "{} (pid {}): {error}",
                 source_socket.browser, source_socket.pid
             );
+            if verify {
+                verify_move_inventory(source_socket, &before, &raw_tab_ids).await;
+            }
             1
         }
     }
@@ -493,5 +631,60 @@ mod tests {
             .expect("raw window target should resolve within the source socket");
 
         assert_eq!(window_id, 7);
+    }
+
+    #[test]
+    fn batch_failures_extracts_id_and_error_pairs_in_order() {
+        let result = json!({
+            "moved": 2,
+            "failed": [
+                {"id": 42, "error": "No tab with id: 42."},
+                {"id": 7, "error": "Cannot move a pinned tab."},
+            ],
+        });
+
+        assert_eq!(
+            batch_failures(&result),
+            vec![
+                (42u64, "No tab with id: 42.".to_string()),
+                (7u64, "Cannot move a pinned tab.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn batch_failures_returns_empty_when_failed_field_omitted() {
+        assert_eq!(batch_failures(&json!({"moved": 3})), vec![]);
+    }
+
+    #[test]
+    fn batch_failures_returns_empty_for_empty_failed_array() {
+        assert_eq!(batch_failures(&json!({"moved": 3, "failed": []})), vec![]);
+    }
+
+    #[test]
+    fn batch_failures_skips_malformed_entries_but_keeps_valid_ones() {
+        let result = json!({
+            "failed": [
+                {"id": 1},
+                {"error": "missing id"},
+                {"id": -5, "error": "negative id"},
+                {"id": "12", "error": "string id"},
+                {"id": 12, "error": 99},
+                null,
+                {"id": 12, "error": "No tab with id: 12."},
+            ],
+        });
+
+        assert_eq!(
+            batch_failures(&result),
+            vec![(12u64, "No tab with id: 12.".to_string())]
+        );
+    }
+
+    #[test]
+    fn batch_failures_returns_empty_when_failed_is_not_an_array() {
+        assert_eq!(batch_failures(&json!({"failed": "oops"})), vec![]);
+        assert_eq!(batch_failures(&json!({"failed": {"id": 1}})), vec![]);
     }
 }

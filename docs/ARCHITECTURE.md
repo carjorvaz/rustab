@@ -63,6 +63,10 @@ Browser packages and release staging materialize `background_core.js` beside eac
 - Chromium managed-release changes must preserve the extension ID derived from the private key/public manifest key relationship; never commit private keys.
 - Keep Orion-specific code limited to manifest/path/runtime compatibility and local read-only synced-state parsing; live tab/window RPCs should remain shared with other WebExtension browsers.
 
+### Batch method responses
+
+`move_tabs` and `close_tabs` execute per tab and report per-item failures in a `failed` array. Chromium's array move/remove APIs are sequential and non-atomic — a stale id aborts the remaining ids after applying earlier ones — so per-item reporting is the resilience boundary. New response fields are additive; the CLI consumes them.
+
 ## Compatibility Commitments
 
 - Keep normal source validation secret-free and runnable on macOS and Linux.

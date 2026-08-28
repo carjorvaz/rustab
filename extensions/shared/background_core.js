@@ -139,8 +139,17 @@
               return;
             }
             ids.forEach((tabId) => requireInteger(tabId, "tab_ids entries"));
-            await api.tabs.remove(ids);
-            result = { ok: true, closed: ids.length };
+            let closed = 0;
+            const failed = [];
+            for (const tabId of ids) {
+              try {
+                await api.tabs.remove(tabId);
+                closed += 1;
+              } catch (e) {
+                failed.push({ id: tabId, error: e?.message || String(e) });
+              }
+            }
+            result = { ok: true, closed, failed };
             break;
           }
 
@@ -192,15 +201,27 @@
             const index = params.index ?? -1;
             requireInteger(index, "index");
 
-            const movedTabs = await api.tabs.move(ids, {
-              windowId: params.window_id,
-              index,
-            });
-            const movedArray = Array.isArray(movedTabs) ? movedTabs : [movedTabs];
+            const movedTabs = [];
+            const failed = [];
+            let nextIndex = index;
+            for (const tabId of ids) {
+              try {
+                movedTabs.push(await api.tabs.move(tabId, {
+                  windowId: params.window_id,
+                  index: nextIndex,
+                }));
+                if (nextIndex !== -1) {
+                  nextIndex += 1;
+                }
+              } catch (e) {
+                failed.push({ id: tabId, error: e?.message || String(e) });
+              }
+            }
             result = {
               ok: true,
-              moved: movedArray.length,
-              tabs: movedArray.map(summarizeTab),
+              moved: movedTabs.length,
+              failed,
+              tabs: movedTabs.map(summarizeTab),
             };
             break;
           }

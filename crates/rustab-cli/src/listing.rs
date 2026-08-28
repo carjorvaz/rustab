@@ -155,6 +155,32 @@ pub(crate) fn sort_window_listings(windows: &mut [WindowListing]) {
     windows.sort_by(WindowListing::sort_key_cmp);
 }
 
+/// Diff two tab inventories by raw tab ID.
+///
+/// Returns `(lost, gained)`: tabs present in `before` but missing from
+/// `after`, and tabs present in `after` but missing from `before`, each
+/// sorted ascending by tab ID.
+pub fn inventory_delta<'a>(
+    before: &'a [TabInfo],
+    after: &'a [TabInfo],
+) -> (Vec<&'a TabInfo>, Vec<&'a TabInfo>) {
+    let before_ids: std::collections::HashSet<u64> = before.iter().map(|tab| tab.id).collect();
+    let after_ids: std::collections::HashSet<u64> = after.iter().map(|tab| tab.id).collect();
+
+    let mut lost: Vec<&TabInfo> = before
+        .iter()
+        .filter(|tab| !after_ids.contains(&tab.id))
+        .collect();
+    let mut gained: Vec<&TabInfo> = after
+        .iter()
+        .filter(|tab| !before_ids.contains(&tab.id))
+        .collect();
+    lost.sort_by_key(|tab| tab.id);
+    gained.sort_by_key(|tab| tab.id);
+
+    (lost, gained)
+}
+
 /// Fetch tab listings from connected browser mediators.
 ///
 /// Returns `None` if every socket failed (errors are printed to stderr).
@@ -329,5 +355,62 @@ mod tests {
                 "active_tab_url": "https://example.test/active",
             })]
         );
+    }
+
+    fn tab_info(id: u64) -> TabInfo {
+        TabInfo {
+            id,
+            title: format!("tab {id}"),
+            url: format!("https://example.test/{id}"),
+            active: false,
+            window_id: 1,
+            index: 0,
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn inventory_delta_with_empty_inventories_reports_nothing() {
+        let (lost, gained) = inventory_delta(&[], &[]);
+
+        assert!(lost.is_empty());
+        assert!(gained.is_empty());
+    }
+
+    #[test]
+    fn inventory_delta_reports_lost_tabs_sorted_by_id() {
+        let before = [tab_info(3), tab_info(1), tab_info(2)];
+        let after = [tab_info(2)];
+
+        let (lost, gained) = inventory_delta(&before, &after);
+
+        let lost_ids = lost.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        assert_eq!(lost_ids, [1, 3]);
+        assert!(gained.is_empty());
+    }
+
+    #[test]
+    fn inventory_delta_reports_gained_tabs_sorted_by_id() {
+        let before = [tab_info(2)];
+        let after = [tab_info(3), tab_info(1), tab_info(2)];
+
+        let (lost, gained) = inventory_delta(&before, &after);
+
+        assert!(lost.is_empty());
+        let gained_ids = gained.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        assert_eq!(gained_ids, [1, 3]);
+    }
+
+    #[test]
+    fn inventory_delta_reports_mixed_changes_sorted_by_id() {
+        let before = [tab_info(5), tab_info(1)];
+        let after = [tab_info(9), tab_info(1)];
+
+        let (lost, gained) = inventory_delta(&before, &after);
+
+        let lost_ids = lost.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        let gained_ids = gained.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        assert_eq!(lost_ids, [5]);
+        assert_eq!(gained_ids, [9]);
     }
 }
