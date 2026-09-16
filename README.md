@@ -150,7 +150,7 @@ Tab and window IDs are command tokens, not a public data model. Copy them from `
 
 ## Development
 
-Durable repo guidance lives under `docs/`; start with `docs/README.md` and `AGENTS.md` if you are an agent.
+Repository architecture, validation and release guidance lives under `docs/`; start with `docs/README.md`.
 
 For the canonical toolchain and exact validation modes, see `docs/VALIDATION.md`.
 

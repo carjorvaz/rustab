@@ -1,6 +1,6 @@
 # Rustab Repo Map
 
-This directory holds durable guidance for humans and agents working on rustab. Keep the top-level `AGENTS.md` short; put details here when they should survive chat history.
+This directory documents rustab's architecture, validation, releases and public/private boundaries.
 
 ## Documents
 
