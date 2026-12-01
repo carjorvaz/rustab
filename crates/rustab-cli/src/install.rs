@@ -5,6 +5,7 @@ use rustab_protocol::{
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -129,8 +130,7 @@ pub fn cmd_install_in(
     let mut temp_counter: u64 = 0;
 
     for browser in BROWSERS {
-        let config_path = home.join(browser.config_dir);
-        if !config_path.exists() {
+        if !has_browser_profile(home, browser) {
             continue;
         }
 
@@ -363,6 +363,44 @@ pub fn manifest_extension_allowlist(
             format!("chrome-extension://{chrome_extension_id}/"),
         ),
     }
+}
+
+pub fn has_browser_profile_dir(config_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(config_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        !is_ignored_profile_entry(&name)
+    })
+}
+
+pub fn has_browser_profile(home: &Path, browser: &BrowserManifestInfo) -> bool {
+    if has_browser_profile_dir(&home.join(browser.config_dir)) {
+        return true;
+    }
+
+    #[cfg(target_os = "macos")]
+    if browser.browser == BrowserKind::Firefox {
+        return has_browser_profile_dir(&home.join("Library/Application Support/Firefox"));
+    }
+
+    false
+}
+
+pub fn primary_manifest_path(home: &Path, browser: &BrowserManifestInfo) -> PathBuf {
+    home.join(browser.config_dir)
+        .join(browser.manifest_subdir)
+        .join(format!("{NATIVE_HOST_NAME}.json"))
+}
+
+fn is_ignored_profile_entry(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("NativeMessagingHosts")
+        || name.eq_ignore_ascii_case("native-messaging-hosts")
+        || name.eq_ignore_ascii_case(".DS_Store")
 }
 
 pub fn manifest_target_dirs(home: &Path, browser: &BrowserManifestInfo) -> Vec<PathBuf> {

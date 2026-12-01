@@ -24,9 +24,9 @@ pub use crate::input::{
     parse_tab_ids, parse_window_arg, MoveIndex, MoveTarget, NonEmpty, WindowArg, MAX_STDIN_BYTES,
 };
 pub use crate::install::{
-    build_manifest, cmd_install, cmd_install_in, manifest_extension_allowlist,
-    manifest_target_dirs, validate_chrome_extension_id, ChromeExtensionIdSource, InstallSummary,
-    InstalledManifest,
+    build_manifest, cmd_install, cmd_install_in, has_browser_profile, has_browser_profile_dir,
+    manifest_extension_allowlist, manifest_target_dirs, primary_manifest_path,
+    validate_chrome_extension_id, ChromeExtensionIdSource, InstallSummary, InstalledManifest,
 };
 pub use crate::listing::{
     fetch_tab_listings, fetch_window_listings, inventory_delta, sort_tab_listings,

@@ -1,6 +1,7 @@
 use crate::client::{discover_sockets_in, send_rpc, BrowserSocket, RpcTransport};
 use crate::install::{
-    manifest_extension_allowlist, manifest_target_dirs, validate_chrome_extension_id,
+    has_browser_profile, manifest_extension_allowlist, manifest_target_dirs, primary_manifest_path,
+    validate_chrome_extension_id,
 };
 use crate::CliError;
 use rustab_protocol::{
@@ -253,8 +254,9 @@ fn check_native_manifests(
             }
         }
 
-        let config_path = home.join(browser.config_dir);
-        if !config_path.exists() {
+        let has_profile = has_browser_profile(home, browser);
+        let has_existing_manifest = primary_manifest_path(home, browser).exists();
+        if !has_profile && !has_existing_manifest {
             continue;
         }
         detected_browser_configs += 1;
@@ -308,7 +310,7 @@ fn check_native_manifests(
         }
 
         #[cfg(target_os = "macos")]
-        if browser.browser == BrowserKind::Orion {
+        if browser.browser == BrowserKind::Orion && has_profile {
             check_orion_extension_install(report, home, &env.chrome_extension_id);
         }
     }

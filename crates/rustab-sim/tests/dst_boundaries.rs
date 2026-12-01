@@ -1,9 +1,9 @@
-#[cfg(target_os = "macos")]
-use rustab_cli::{cmd_doctor_with, DoctorEnv};
 use rustab_cli::{
-    cmd_install_in, collect_tab_ids_from_reader, discover_sockets_in, manifest_target_dirs,
-    validate_chrome_extension_id, validate_manifest, Cli, CliError, CliParseErrorKind, Command,
-    MoveIndex, OutputFormat, SyncedCommand, SyncedSource,
+    build_manifest, cmd_doctor_with, cmd_install_in, collect_tab_ids_from_reader,
+    discover_sockets_in, has_browser_profile, has_browser_profile_dir, manifest_target_dirs,
+    primary_manifest_path, run_doctor, validate_chrome_extension_id, validate_manifest, Cli,
+    CliError, CliParseErrorKind, Command, DiagnosticLevel, DoctorEnv, MoveIndex, OutputFormat,
+    SyncedCommand, SyncedSource,
 };
 use rustab_mediator::detect_browser_from_launch_context;
 use rustab_protocol::{
@@ -13,7 +13,10 @@ use rustab_protocol::{
     WindowId, WindowRef, BROWSERS, CHROME_EXTENSION_ID, FIREFOX_EXTENSION_ID, MAX_TIMEOUT_SECS,
     NATIVE_HOST_NAME, ORION_CLIENT_REQUEST_TIMEOUT_HEADROOM_SECS,
 };
-use rustab_sim::{sim_seeds, SimRng, TempDir};
+use rustab_sim::{
+    run_paused_async, sim_seeds, SimBrowserModel, SimBrowserNode, SimBrowserSpec, SimNetwork,
+    SimRng, SimTabSpec, SimWindowSpec, TempDir,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, Read};
@@ -909,9 +912,15 @@ fn install_atomic_manifests_extension_id_validation_and_doctor_manifest_checks()
     let chrome_spec = BrowserKind::Chrome.manifest_spec().unwrap();
     let firefox_spec = BrowserKind::Firefox.manifest_spec().unwrap();
     std::fs::create_dir_all(home.join(chrome_spec.config_dir)).unwrap();
+    std::fs::write(home.join(chrome_spec.config_dir).join("Local State"), b"{}").unwrap();
     std::fs::create_dir_all(home.join(firefox_spec.config_dir)).unwrap();
+    std::fs::write(
+        home.join(firefox_spec.config_dir).join("profiles.ini"),
+        b"[General]\n",
+    )
+    .unwrap();
     if let Some(orion_spec) = BrowserKind::Orion.manifest_spec() {
-        std::fs::create_dir_all(home.join(orion_spec.config_dir)).unwrap();
+        std::fs::create_dir_all(home.join(orion_spec.config_dir).join("Defaults")).unwrap();
     }
 
     let mut install_out = Vec::new();
@@ -1011,11 +1020,293 @@ fn install_atomic_manifests_extension_id_validation_and_doctor_manifest_checks()
     let _ = BROWSERS;
 }
 
+fn minimal_browser_spec(window_id: u64, tab_id: u64) -> SimBrowserSpec {
+    SimBrowserSpec {
+        windows: vec![SimWindowSpec {
+            id: window_id,
+            focused: true,
+            window_type: "normal".to_string(),
+            state: "normal".to_string(),
+            incognito: false,
+            tabs: vec![SimTabSpec {
+                id: tab_id,
+                title: "Home".to_string(),
+                url: "https://example.test".to_string(),
+                active: true,
+                window_id,
+                index: 0,
+                pinned: false,
+                unmovable: false,
+            }],
+        }],
+        next_tab_id: tab_id + 1,
+        clock_ms: 1_700_000_000_000,
+    }
+}
+
+#[test]
+fn has_browser_profile_dir_ignores_manifest_only_and_ds_store_entries() {
+    let tmp = TempDir::new("profile-dir-detection");
+    let root = tmp.path();
+
+    assert!(!has_browser_profile_dir(&root.join("missing")));
+
+    let file_path = root.join("regular-file");
+    std::fs::write(&file_path, b"data").unwrap();
+    assert!(!has_browser_profile_dir(&file_path));
+
+    let empty_dir = root.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert!(!has_browser_profile_dir(&empty_dir));
+
+    let chromium_manifest_only = root.join("edge-manifest-only");
+    std::fs::create_dir_all(chromium_manifest_only.join("NativeMessagingHosts")).unwrap();
+    std::fs::write(
+        chromium_manifest_only.join("NativeMessagingHosts/com.8bit.bitwarden.json"),
+        b"{}",
+    )
+    .unwrap();
+    assert!(!has_browser_profile_dir(&chromium_manifest_only));
+
+    std::fs::write(chromium_manifest_only.join(".DS_Store"), b"finder").unwrap();
+    assert!(!has_browser_profile_dir(&chromium_manifest_only));
+
+    let firefox_manifest_only = root.join("mozilla-manifest-only");
+    std::fs::create_dir_all(firefox_manifest_only.join("native-messaging-hosts")).unwrap();
+    std::fs::write(
+        firefox_manifest_only.join("native-messaging-hosts/com.8bit.bitwarden.json"),
+        b"{}",
+    )
+    .unwrap();
+    std::fs::write(firefox_manifest_only.join(".DS_Store"), b"finder").unwrap();
+    assert!(!has_browser_profile_dir(&firefox_manifest_only));
+
+    let mixed_case_manifest_only = root.join("mixed-case-manifest-only");
+    std::fs::create_dir_all(mixed_case_manifest_only.join("nAtIvEmEsSaGiNgHoStS")).unwrap();
+    std::fs::create_dir_all(mixed_case_manifest_only.join("NATIVE-MESSAGING-HOSTS")).unwrap();
+    assert!(!has_browser_profile_dir(&mixed_case_manifest_only));
+
+    std::fs::write(chromium_manifest_only.join("Local State"), b"{}").unwrap();
+    assert!(has_browser_profile_dir(&chromium_manifest_only));
+
+    std::fs::create_dir_all(firefox_manifest_only.join("firefox")).unwrap();
+    assert!(has_browser_profile_dir(&firefox_manifest_only));
+
+    let profile_ini_dir = root.join("zen-profile");
+    std::fs::create_dir_all(&profile_ini_dir).unwrap();
+    std::fs::write(profile_ini_dir.join("profiles.ini"), b"[General]\n").unwrap();
+    assert!(has_browser_profile_dir(&profile_ini_dir));
+}
+
+#[test]
+fn manifest_only_browser_dirs_ignored_by_doctor_and_install() {
+    run_paused_async(async {
+        let tmp = TempDir::new("manifest-only-doctor-install");
+        let home = tmp.path().join("home");
+        let sock_dir = tmp.path().join("socks");
+        std::fs::create_dir_all(&home).unwrap();
+        prepare_socket_dir_at(&sock_dir).unwrap();
+
+        let mediator = tmp.path().join("rustab-mediator");
+        std::fs::write(&mediator, b"#!/bin/sh\n").unwrap();
+
+        let chrome_spec = BrowserKind::Chrome.manifest_spec().unwrap();
+        let edge_spec = BrowserKind::Edge.manifest_spec().unwrap();
+        let vivaldi_spec = BrowserKind::Vivaldi.manifest_spec().unwrap();
+        let firefox_spec = BrowserKind::Firefox.manifest_spec().unwrap();
+        let zen_spec = BrowserKind::Zen.manifest_spec().unwrap();
+
+        let edge_nmh = home
+            .join(edge_spec.config_dir)
+            .join(edge_spec.manifest_subdir);
+        std::fs::create_dir_all(&edge_nmh).unwrap();
+        std::fs::write(edge_nmh.join("com.8bit.bitwarden.json"), b"{}").unwrap();
+        std::fs::write(home.join(edge_spec.config_dir).join(".DS_Store"), b"finder").unwrap();
+
+        let vivaldi_nmh = home
+            .join(vivaldi_spec.config_dir)
+            .join(vivaldi_spec.manifest_subdir);
+        std::fs::create_dir_all(&vivaldi_nmh).unwrap();
+        std::fs::write(vivaldi_nmh.join("com.anthropic.claude_code.json"), b"{}").unwrap();
+
+        let firefox_nmh = home
+            .join(firefox_spec.config_dir)
+            .join(firefox_spec.manifest_subdir);
+        std::fs::create_dir_all(&firefox_nmh).unwrap();
+        std::fs::write(firefox_nmh.join("com.8bit.bitwarden.json"), b"{}").unwrap();
+        std::fs::write(
+            home.join(firefox_spec.config_dir).join(".DS_Store"),
+            b"finder",
+        )
+        .unwrap();
+
+        assert!(!has_browser_profile(&home, edge_spec));
+        assert!(!has_browser_profile(&home, vivaldi_spec));
+        assert!(!has_browser_profile(&home, firefox_spec));
+
+        let manifest_only_err =
+            cmd_install_in(&home, &mediator, None, &mut Vec::new(), &mut Vec::new())
+                .expect_err("manifest-only dirs must not be treated as installed browsers");
+        assert!(matches!(manifest_only_err, CliError::NoBrowsersDetected));
+        assert!(!primary_manifest_path(&home, edge_spec).exists());
+        assert!(!primary_manifest_path(&home, vivaldi_spec).exists());
+        assert!(!primary_manifest_path(&home, firefox_spec).exists());
+
+        std::fs::create_dir_all(home.join(chrome_spec.config_dir)).unwrap();
+        std::fs::write(home.join(chrome_spec.config_dir).join("Local State"), b"{}").unwrap();
+        std::fs::create_dir_all(home.join(zen_spec.config_dir)).unwrap();
+        std::fs::write(
+            home.join(zen_spec.config_dir).join("profiles.ini"),
+            b"[General]\n",
+        )
+        .unwrap();
+
+        assert!(has_browser_profile(&home, chrome_spec));
+        assert!(has_browser_profile(&home, zen_spec));
+
+        let mut install_out = Vec::new();
+        let mut install_err = Vec::new();
+        let install_code =
+            cmd_install_in(&home, &mediator, None, &mut install_out, &mut install_err)
+                .expect("install succeeds for real profiles");
+        assert_eq!(install_code, ExitCode::SUCCESS);
+        assert!(install_err.is_empty());
+        let install_text = String::from_utf8(install_out).unwrap();
+        assert!(install_text.contains("chrome: installed"));
+        assert!(install_text.contains("zen: installed"));
+        assert!(!install_text.contains("edge:"));
+        assert!(!install_text.contains("vivaldi:"));
+        assert!(!install_text.contains("firefox:"));
+        assert!(primary_manifest_path(&home, chrome_spec).exists());
+        assert!(primary_manifest_path(&home, zen_spec).exists());
+        assert!(!primary_manifest_path(&home, edge_spec).exists());
+        assert!(!primary_manifest_path(&home, vivaldi_spec).exists());
+        assert!(!primary_manifest_path(&home, firefox_spec).exists());
+
+        let mut net = SimNetwork::new(23);
+        net.add_node(SimBrowserNode::new(
+            BrowserKind::Chrome,
+            MediatorPid::new(1001).unwrap(),
+            SimBrowserModel::from_spec(&minimal_browser_spec(1, 10)),
+        ));
+        net.add_node(SimBrowserNode::new(
+            BrowserKind::Zen,
+            MediatorPid::new(1002).unwrap(),
+            SimBrowserModel::from_spec(&minimal_browser_spec(2, 20)),
+        ));
+        let sockets = net.sockets();
+        let (transport, _handle) = net.start();
+
+        let env = DoctorEnv {
+            socket_dir: sock_dir.clone(),
+            home: Some(home.clone()),
+            current_mediator: Some(mediator.clone()),
+            chrome_extension_id: CHROME_EXTENSION_ID.to_string(),
+        };
+
+        let clean_report = run_doctor(&transport, &env, Some(&sockets), None).await;
+        assert_eq!(clean_report.warning_count(), 0, "{clean_report:?}");
+        assert_eq!(clean_report.error_count(), 0, "{clean_report:?}");
+        assert_eq!(clean_report.exit_code(), ExitCode::SUCCESS);
+        for entry in &clean_report.entries {
+            let lower = entry.message.to_ascii_lowercase();
+            assert!(!lower.contains("edge"), "unexpected edge entry: {entry:?}");
+            assert!(
+                !lower.contains("vivaldi"),
+                "unexpected vivaldi entry: {entry:?}"
+            );
+            assert!(
+                !lower.contains("firefox"),
+                "unexpected firefox entry: {entry:?}"
+            );
+            assert!(
+                !lower.contains("brave"),
+                "unexpected brave entry: {entry:?}"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let firefox_profile = home.join("Library/Application Support/Firefox");
+            std::fs::create_dir_all(&firefox_profile).unwrap();
+            std::fs::write(firefox_profile.join("profiles.ini"), b"[General]\n").unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let firefox_profile = home.join(firefox_spec.config_dir).join("firefox");
+            std::fs::create_dir_all(&firefox_profile).unwrap();
+            std::fs::write(firefox_profile.join("profiles.ini"), b"[General]\n").unwrap();
+        }
+        assert!(has_browser_profile(&home, firefox_spec));
+
+        let firefox_missing_report = run_doctor(&transport, &env, Some(&sockets), None).await;
+        assert!(firefox_missing_report.entries.iter().any(|entry| {
+            entry.level == DiagnosticLevel::Warn
+                && entry
+                    .message
+                    .contains("firefox native host manifest is missing")
+        }));
+        assert!(firefox_missing_report.entries.iter().any(|entry| {
+            entry.level == DiagnosticLevel::Error
+                && entry.message.contains(
+                    "firefox profile exists, but no rustab native host manifests were found",
+                )
+        }));
+
+        let mut firefox_install_out = Vec::new();
+        cmd_install_in(
+            &home,
+            &mediator,
+            None,
+            &mut firefox_install_out,
+            &mut Vec::new(),
+        )
+        .expect("install picks up newly added firefox profile");
+        assert!(primary_manifest_path(&home, firefox_spec).exists());
+        assert!(!primary_manifest_path(&home, edge_spec).exists());
+        assert!(!primary_manifest_path(&home, vivaldi_spec).exists());
+
+        let edge_manifest = primary_manifest_path(&home, edge_spec);
+        std::fs::write(&edge_manifest, b"{broken json").unwrap();
+
+        let vivaldi_manifest = primary_manifest_path(&home, vivaldi_spec);
+        let valid_vivaldi = build_manifest(vivaldi_spec, &mediator, CHROME_EXTENSION_ID).unwrap();
+        std::fs::write(&vivaldi_manifest, valid_vivaldi).unwrap();
+
+        let mut edge_reinstall_out = Vec::new();
+        cmd_install_in(
+            &home,
+            &mediator,
+            None,
+            &mut edge_reinstall_out,
+            &mut Vec::new(),
+        )
+        .expect("reinstall succeeds for real profiles");
+        let edge_reinstall_text = String::from_utf8(edge_reinstall_out).unwrap();
+        assert!(!edge_reinstall_text.contains("edge:"));
+        assert!(!edge_reinstall_text.contains("vivaldi:"));
+        assert_eq!(
+            std::fs::read_to_string(&edge_manifest).unwrap(),
+            "{broken json"
+        );
+
+        let mut diagnosed_out = Vec::new();
+        let diagnosed_code =
+            cmd_doctor_with(&transport, &env, Some(&sockets), None, &mut diagnosed_out)
+                .await
+                .unwrap();
+        assert_eq!(diagnosed_code, ExitCode::FAILURE);
+        let diagnosed_text = String::from_utf8(diagnosed_out).unwrap();
+        assert!(diagnosed_text.contains("invalid JSON"));
+        assert!(diagnosed_text.contains(&edge_manifest.display().to_string()));
+        assert!(diagnosed_text.contains("vivaldi native host manifest is readable"));
+        assert!(diagnosed_text.contains("firefox native host manifest is readable"));
+    });
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn doctor_macos_orion_mv2_vs_mv3_extension_checks() {
-    use rustab_sim::{run_paused_async, SimNetwork};
-
     run_paused_async(async {
         let tmp = TempDir::new("orion-doctor");
         let home = tmp.path().join("home");
@@ -1023,7 +1314,7 @@ fn doctor_macos_orion_mv2_vs_mv3_extension_checks() {
         prepare_socket_dir_at(&sock_dir).unwrap();
 
         let orion_spec = BrowserKind::Orion.manifest_spec().unwrap();
-        std::fs::create_dir_all(home.join(orion_spec.config_dir)).unwrap();
+        std::fs::create_dir_all(home.join(orion_spec.config_dir).join("Defaults")).unwrap();
         let mediator = tmp.path().join("rustab-mediator");
         std::fs::write(&mediator, b"#!/bin/sh\n").unwrap();
         cmd_install_in(&home, &mediator, None, &mut Vec::new(), &mut Vec::new()).unwrap();
