@@ -3,6 +3,10 @@ name = "rustab-cli"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "rustab_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rustab"
 path = "src/main.rs"
@@ -11,9 +15,9 @@ path = "src/main.rs"
 rustab-protocol = { path = "../rustab-protocol" }
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util"] }
 clap = { version = "4", features = ["derive"] }
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"

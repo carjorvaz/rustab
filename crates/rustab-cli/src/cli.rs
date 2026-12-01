@@ -1,7 +1,8 @@
+use crate::input::{parse_move_index, MoveIndex};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-#[derive(Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(
     name = "rustab",
     version,
@@ -12,13 +13,13 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Clone, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     Tsv,
     Json,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// List open tabs across all browsers
     List {
@@ -53,8 +54,13 @@ pub enum Command {
         #[arg(long, value_name = "TAB_ID", conflicts_with = "to_window")]
         to_tab: Option<String>,
         /// Target index in the destination window (`-1` appends)
-        #[arg(long, default_value_t = -1, allow_negative_numbers = true)]
-        index: i64,
+        #[arg(
+            long,
+            default_value = "-1",
+            allow_negative_numbers = true,
+            value_parser = parse_move_index
+        )]
+        index: MoveIndex,
         /// Diff the source browser's full tab inventory around the move and report changes
         #[arg(long)]
         verify: bool,
@@ -77,8 +83,8 @@ pub enum Command {
         #[arg(long, value_name = "WINDOW_ID")]
         window: Option<String>,
         /// Target index in the destination window
-        #[arg(long, allow_negative_numbers = true)]
-        index: Option<i64>,
+        #[arg(long)]
+        index: Option<usize>,
     },
     /// Show connected browsers
     Clients,
@@ -107,92 +113,7 @@ pub enum Command {
     },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn move_accepts_space_separated_append_index() {
-        let cli = Cli::try_parse_from([
-            "rustab",
-            "move",
-            "--to-window",
-            "b.123.w.456",
-            "--index",
-            "-1",
-            "b.123.789",
-        ])
-        .expect("move --index -1 should parse");
-
-        let Command::Move { index, tab_ids, .. } = cli.command else {
-            panic!("expected move command");
-        };
-
-        assert_eq!(index, -1);
-        assert_eq!(tab_ids, ["b.123.789"]);
-    }
-
-    #[test]
-    fn move_accepts_verify_flag() {
-        let cli = Cli::try_parse_from([
-            "rustab",
-            "move",
-            "--to-window",
-            "b.123.w.456",
-            "--verify",
-            "b.123.789",
-        ])
-        .expect("move --verify should parse");
-
-        let Command::Move {
-            verify, tab_ids, ..
-        } = cli.command
-        else {
-            panic!("expected move command");
-        };
-
-        assert!(verify);
-        assert_eq!(tab_ids, ["b.123.789"]);
-    }
-
-    #[test]
-    fn open_accepts_negative_index_for_command_validation() {
-        let cli = Cli::try_parse_from(["rustab", "open", "https://example.com", "--index", "-1"])
-            .expect("open --index -1 should parse so validation can report the command error");
-
-        let Command::Open { index, .. } = cli.command else {
-            panic!("expected open command");
-        };
-
-        assert_eq!(index, Some(-1));
-    }
-
-    #[test]
-    fn doctor_accepts_custom_chrome_extension_id() {
-        let cli = Cli::try_parse_from([
-            "rustab",
-            "doctor",
-            "--chrome-extension-id",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ])
-        .expect("doctor --chrome-extension-id should parse");
-
-        let Command::Doctor {
-            chrome_extension_id,
-            ..
-        } = cli.command
-        else {
-            panic!("expected doctor command");
-        };
-
-        assert_eq!(
-            chrome_extension_id.as_deref(),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
-    }
-}
-
-#[derive(Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum SyncedCommand {
     /// List synced tabs
     List {

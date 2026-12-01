@@ -1,0 +1,22 @@
+[package]
+name = "rustab-sim"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "rustab_sim"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc.workspace = true
+rustab-cli = { path = "../rustab-cli" }
+rustab-mediator = { path = "../rustab-mediator" }
+rustab-protocol = { path = "../rustab-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "test-util"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"

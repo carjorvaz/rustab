@@ -3,10 +3,11 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: scripts/validate [fast|full|release]
+Usage: scripts/validate [hygiene|fast|full|release]
 
 Modes:
-  fast     format check, source version sync, extension JS syntax/behavior, clippy, nextest
+  hygiene  repository hygiene, comment policy, and TigerStyle static checks
+  fast     format check, hygiene check, source version sync, extension JS syntax/behavior, clippy, nextest
   full     fast plus nix flake check
   release  full plus signed Firefox XPI sync and source-version printout for tag sanity
 EOF
@@ -40,6 +41,196 @@ check_format() {
   treefmt --fail-on-change
 }
 
+check_hygiene() {
+  section "Checking repository hygiene and TigerStyle policy"
+  require_command python3
+  python3 - <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(".")
+violations = []
+
+for forbidden_dir in ("docs", ".skills"):
+    if (root / forbidden_dir).exists():
+        violations.append(f"forbidden directory exists: {forbidden_dir}/")
+
+prod_roots = [
+    root / "crates/rustab-protocol/src",
+    root / "crates/rustab-mediator/src",
+    root / "crates/rustab-cli/src",
+]
+sim_root = root / "crates/rustab-sim"
+cli_help_file = root / "crates/rustab-cli/src/cli.rs"
+
+
+def scan_rust_file(path: pathlib.Path, allow_clap_doc: bool, check_prod_bans: bool) -> None:
+    text = path.read_text(encoding="utf-8")
+    n = len(text)
+    i = 0
+    line = 1
+    code_chars = []
+
+    while i < n:
+        ch = text[i]
+
+        if ch == "\n":
+            line += 1
+            code_chars.append(ch)
+            i += 1
+            continue
+
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if ch in ("r", "b", "c"):
+            prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+            if not prev_is_ident:
+                j = i
+                if ch in ("b", "c") and j + 1 < n and text[j + 1] == "r":
+                    j += 1
+                if text[j] == "r":
+                    k = j + 1
+                    while k < n and text[k] == "#":
+                        k += 1
+                    if k < n and text[k] == '"':
+                        hashes = k - (j + 1)
+                        i = k + 1
+                        while i < n:
+                            if text[i] == "\n":
+                                line += 1
+                            if text[i] == '"' and text[i + 1 : i + 1 + hashes] == "#" * hashes:
+                                i += 1 + hashes
+                                break
+                            i += 1
+                        code_chars.append(" ")
+                        continue
+
+        # Byte/C string literals: b"...", c"..."
+        if ch in ("b", "c") and i + 1 < n and text[i + 1] == '"':
+            prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+            if not prev_is_ident:
+                i += 2
+                while i < n:
+                    if text[i] == "\\":
+                        i += 2
+                        continue
+                    if text[i] == "\n":
+                        line += 1
+                    if text[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                code_chars.append(" ")
+                continue
+
+        # Normal string literals
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        line += 1
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    line += 1
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            code_chars.append(" ")
+            continue
+
+        # Char literals (distinguished from lifetimes like 'a / 'static)
+        if ch == "'":
+            if i + 2 < n and text[i + 1] == "\\" and text[i + 2] != "\n":
+                j = i + 3
+                while j < n and text[j] != "'" and text[j] != "\n":
+                    j += 1
+                if j < n and text[j] == "'":
+                    i = j + 1
+                    code_chars.append(" ")
+                    continue
+            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                i += 3
+                code_chars.append(" ")
+                continue
+
+        # Line comments
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            start_line = line
+            end = text.find("\n", i)
+            if end == -1:
+                end = n
+            comment = text[i:end]
+            is_allowed_clap_doc = (
+                allow_clap_doc
+                and comment.startswith("///")
+                and not comment.startswith("////")
+            )
+            if not is_allowed_clap_doc:
+                violations.append(f"{path}:{start_line}: disallowed line comment")
+            i = end
+            continue
+
+        # Block comments (supports Rust nesting)
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start_line = line
+            violations.append(f"{path}:{start_line}: disallowed block comment")
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "\n":
+                    line += 1
+                    i += 1
+                elif text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        code_chars.append(ch)
+        i += 1
+
+    if check_prod_bans:
+        code = "".join(code_chars)
+        for pattern, message in (
+            (r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", "inline #[cfg(test)] is banned"),
+            (r"Arc\s*<\s*Mutex\b", "Arc<Mutex is banned"),
+            (r"\bRwLock\b", "RwLock is banned"),
+            (
+                r"(?<!')\bstatic\b[^;]*\bAtomic[A-Za-z0-9_]*\b",
+                "static Atomic is banned",
+            ),
+        ):
+            for match in re.finditer(pattern, code):
+                line_no = code.count("\n", 0, match.start()) + 1
+                violations.append(f"{path}:{line_no}: {message}")
+
+
+for prod_root in prod_roots:
+    for rs_file in sorted(prod_root.rglob("*.rs")):
+        scan_rust_file(
+            rs_file,
+            allow_clap_doc=(rs_file == cli_help_file),
+            check_prod_bans=True,
+        )
+
+if sim_root.exists():
+    for rs_file in sorted(sim_root.rglob("*.rs")):
+        scan_rust_file(rs_file, allow_clap_doc=False, check_prod_bans=False)
+
+if violations:
+    for violation in violations:
+        print(f"hygiene error: {violation}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 check_versions() {
   section "Checking source version metadata"
   require_command python3
@@ -70,7 +261,9 @@ check_clippy() {
 
 check_tests() {
   section "Running tests with cargo-nextest"
+  require_command cargo
   require_command cargo-nextest "enter the Nix dev shell or install cargo-nextest"
+  cargo build --workspace --bins
   cargo nextest run --workspace
 }
 
@@ -91,6 +284,7 @@ print_release_version() {
 
 run_fast() {
   check_format
+  check_hygiene
   check_versions
   check_extension_js
   check_clippy
@@ -111,6 +305,9 @@ run_release() {
 }
 
 case "$mode" in
+  hygiene)
+    check_hygiene
+    ;;
   fast)
     run_fast
     ;;

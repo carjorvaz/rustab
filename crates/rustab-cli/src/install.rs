@@ -1,44 +1,132 @@
+use crate::CliError;
 use rustab_protocol::{
-    BrowserManifestInfo, BROWSERS, CHROME_EXTENSION_ID, FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME,
+    BrowserKind, BrowserManifestInfo, ManifestFamily, BROWSERS, CHROME_EXTENSION_ID,
+    FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME,
 };
-use serde_json::json;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-pub fn cmd_install(mediator_path: Option<PathBuf>, chrome_extension_id: Option<String>) -> i32 {
-    let mediator = match mediator_path
+const CHROME_EXTENSION_ID_LEN: usize = 32;
+const MAX_TEMP_FILE_ATTEMPTS: u64 = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledManifest {
+    pub browser: BrowserKind,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeExtensionIdSource {
+    BuiltIn,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSummary {
+    pub installed: Vec<InstalledManifest>,
+    pub extension_id_source: ChromeExtensionIdSource,
+}
+
+impl InstallSummary {
+    pub fn location_count(&self) -> usize {
+        self.installed.len()
+    }
+
+    pub fn browser_count(&self) -> usize {
+        self.browsers().len()
+    }
+
+    pub fn has_orion(&self) -> bool {
+        self.installed
+            .iter()
+            .any(|item| item.browser == BrowserKind::Orion)
+    }
+
+    pub fn has_non_orion(&self) -> bool {
+        self.installed
+            .iter()
+            .any(|item| item.browser != BrowserKind::Orion)
+    }
+
+    fn browsers(&self) -> BTreeSet<BrowserKind> {
+        self.installed.iter().map(|item| item.browser).collect()
+    }
+}
+
+#[derive(Serialize)]
+struct ChromiumNativeManifest<'a> {
+    name: &'static str,
+    description: &'static str,
+    path: &'a str,
+    #[serde(rename = "type")]
+    manifest_type: &'static str,
+    allowed_origins: [String; 1],
+}
+
+#[derive(Serialize)]
+struct FirefoxNativeManifest<'a> {
+    name: &'static str,
+    description: &'static str,
+    path: &'a str,
+    #[serde(rename = "type")]
+    manifest_type: &'static str,
+    allowed_extensions: [&'static str; 1],
+}
+
+pub fn validate_chrome_extension_id(id: &str) -> Result<&str, CliError> {
+    if id.len() == CHROME_EXTENSION_ID_LEN && id.bytes().all(|byte| matches!(byte, b'a'..=b'p')) {
+        Ok(id)
+    } else {
+        Err(CliError::InvalidChromeExtensionId(id.to_string()))
+    }
+}
+
+pub fn cmd_install(
+    mediator_path: Option<PathBuf>,
+    chrome_extension_id: Option<&str>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<ExitCode, CliError> {
+    let mediator = mediator_path
         .or_else(find_sibling_mediator)
         .or_else(|| find_in_path("rustab-mediator"))
-    {
-        Some(path) => path,
-        None => {
-            eprintln!("Could not find rustab-mediator. Use --mediator-path to specify.");
-            return 1;
-        }
+        .ok_or(CliError::MediatorNotFound)?;
+
+    let mediator_abs = std::fs::canonicalize(&mediator).map_err(|error| {
+        CliError::InvalidInput(format!(
+            "Cannot resolve mediator path {}: {error}",
+            mediator.display()
+        ))
+    })?;
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or(CliError::MissingHomeDir)?;
+
+    cmd_install_in(&home, &mediator_abs, chrome_extension_id, stdout, stderr)
+}
+
+pub fn cmd_install_in(
+    home: &Path,
+    mediator_path: &Path,
+    chrome_extension_id: Option<&str>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<ExitCode, CliError> {
+    let (chrome_ext_id, extension_id_source) = match chrome_extension_id {
+        Some(custom) => (
+            validate_chrome_extension_id(custom)?,
+            ChromeExtensionIdSource::Custom,
+        ),
+        None => (CHROME_EXTENSION_ID, ChromeExtensionIdSource::BuiltIn),
     };
 
-    let mediator_abs = match std::fs::canonicalize(&mediator) {
-        Ok(path) => path,
-        Err(e) => {
-            eprintln!("Cannot resolve mediator path {}: {e}", mediator.display());
-            return 1;
-        }
-    };
-
-    let home = match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home),
-        None => {
-            eprintln!("$HOME not set");
-            return 1;
-        }
-    };
-
-    let using_default_chrome_extension_id = chrome_extension_id.is_none();
-    let chrome_ext_id = chrome_extension_id.unwrap_or_else(|| CHROME_EXTENSION_ID.to_string());
-
-    let mut installed_locations = 0;
-    let mut installed_browsers = 0;
-    let mut installed_orion = false;
-    let mut installed_non_orion = false;
+    let mut installed = Vec::new();
+    let mut temp_counter: u64 = 0;
 
     for browser in BROWSERS {
         let config_path = home.join(browser.config_dir);
@@ -46,80 +134,172 @@ pub fn cmd_install(mediator_path: Option<PathBuf>, chrome_extension_id: Option<S
             continue;
         }
 
-        let manifest = match build_manifest(browser, &mediator_abs, &chrome_ext_id) {
+        let manifest = match build_manifest(browser, mediator_path, chrome_ext_id) {
             Ok(manifest) => manifest,
             Err(error) => {
-                eprintln!("{}: {error}", browser.name);
+                writeln!(stderr, "{}: {error}", browser.browser)?;
                 continue;
             }
         };
 
-        let mut wrote_manifest_for_browser = false;
-
-        for manifest_dir in manifest_target_dirs(&home, browser) {
-            if let Err(e) = std::fs::create_dir_all(&manifest_dir) {
-                eprintln!(
-                    "{}: failed to create manifest dir {}: {e}",
-                    browser.name,
+        for manifest_dir in manifest_target_dirs(home, browser) {
+            if let Err(error) = std::fs::create_dir_all(&manifest_dir) {
+                writeln!(
+                    stderr,
+                    "{}: failed to create manifest dir {}: {error}",
+                    browser.browser,
                     manifest_dir.display()
-                );
+                )?;
                 continue;
             }
 
             let manifest_path = manifest_dir.join(format!("{NATIVE_HOST_NAME}.json"));
-            match std::fs::write(&manifest_path, &manifest) {
+            match write_file_atomic(&manifest_path, manifest.as_bytes(), &mut temp_counter) {
                 Ok(()) => {
-                    println!("{}: installed {}", browser.name, manifest_path.display());
-                    wrote_manifest_for_browser = true;
-                    installed_locations += 1;
+                    writeln!(
+                        stdout,
+                        "{}: installed {}",
+                        browser.browser,
+                        manifest_path.display()
+                    )?;
+                    installed.push(InstalledManifest {
+                        browser: browser.browser,
+                        path: manifest_path,
+                    });
                 }
-                Err(e) => eprintln!("{}: failed to write manifest: {e}", browser.name),
-            }
-        }
-
-        if wrote_manifest_for_browser {
-            installed_browsers += 1;
-            if browser.name == "orion" {
-                installed_orion = true;
-            } else {
-                installed_non_orion = true;
+                Err(error) => {
+                    writeln!(
+                        stderr,
+                        "{}: failed to write manifest: {error}",
+                        browser.browser
+                    )?;
+                }
             }
         }
     }
 
-    if installed_locations == 0 {
-        eprintln!("No browsers detected. Check that browser config directories exist.");
-        return 1;
+    let summary = InstallSummary {
+        installed,
+        extension_id_source,
+    };
+
+    if summary.location_count() == 0 {
+        return Err(CliError::NoBrowsersDetected);
     }
 
-    println!(
-        "\nInstalled manifests at {installed_locations} location(s) across {installed_browsers} browser(s)."
-    );
-    if using_default_chrome_extension_id {
-        println!("Using built-in Chromium extension ID: {CHROME_EXTENSION_ID}");
-        println!("Pass --chrome-extension-id to override it for a custom unpacked build.");
-    }
-    println!("Next steps:");
-    if installed_orion && installed_non_orion {
-        println!("  1. Install the browser extension:");
-        println!("     - Chrome/Chromium-family: load unpacked from extensions/chrome");
-        println!("     - Firefox: open the signed Firefox XPI");
-        println!(
-            "     - Orion: load unpacked from extensions/orion/ or use the flake orion-extension package"
-        );
-    } else if installed_orion {
-        println!(
-            "  1. Install the Orion extension (load unpacked from extensions/orion/ or use the flake orion-extension package)"
-        );
-    } else {
-        println!(
-            "  1. Install the browser extension (load unpacked from extensions/chrome or open the signed Firefox XPI)"
-        );
-    }
-    println!("  2. Restart your browser");
-    println!("  3. Run `rustab clients` to verify the connection");
+    write_install_summary(&summary, stdout)?;
+    Ok(ExitCode::SUCCESS)
+}
 
-    0
+fn write_install_summary(summary: &InstallSummary, stdout: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        stdout,
+        "\nInstalled manifests at {} location(s) across {} browser(s).",
+        summary.location_count(),
+        summary.browser_count()
+    )?;
+    if summary.extension_id_source == ChromeExtensionIdSource::BuiltIn {
+        writeln!(
+            stdout,
+            "Using built-in Chromium extension ID: {CHROME_EXTENSION_ID}"
+        )?;
+        writeln!(
+            stdout,
+            "Pass --chrome-extension-id to override it for a custom unpacked build."
+        )?;
+    }
+    writeln!(stdout, "Next steps:")?;
+    match (summary.has_orion(), summary.has_non_orion()) {
+        (true, true) => {
+            writeln!(stdout, "  1. Install the browser extension:")?;
+            writeln!(
+                stdout,
+                "     - Chrome/Chromium-family and Orion: build staged packages with `nix build .#chrome-extension .#orion-extension` and load `result` (Chromium) / `result-1` (Orion)"
+            )?;
+            writeln!(
+                stdout,
+                "     - Firefox/Zen: open the signed XPI from `extensions/firefox-signed/`"
+            )?;
+        }
+        (true, false) => {
+            writeln!(
+                stdout,
+                "  1. Build the staged Orion extension with `nix build .#orion-extension` (or `nix build .#chrome-extension .#orion-extension`) and load it in Orion"
+            )?;
+        }
+        (false, _) => {
+            writeln!(
+                stdout,
+                "  1. Install the browser extension (build staged Chromium extension with `nix build .#chrome-extension .#orion-extension` and load `result`, or open the signed Firefox XPI from `extensions/firefox-signed/`)"
+            )?;
+        }
+    }
+    writeln!(stdout, "  2. Restart your browser")?;
+    writeln!(stdout, "  3. Run `rustab clients` to verify the connection")?;
+    Ok(())
+}
+
+fn write_file_atomic(target: &Path, contents: &[u8], counter: &mut u64) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manifest path has no parent directory",
+        )
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "manifest path has no file name",
+            )
+        })?;
+    let pid = std::process::id();
+
+    let mut attempt = 0;
+    let (tmp_path, mut file) = loop {
+        if attempt >= MAX_TEMP_FILE_ATTEMPTS {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique temporary manifest file",
+            ));
+        }
+        let seq = *counter;
+        *counter = counter.wrapping_add(1);
+        attempt += 1;
+
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let write_result = (|| -> io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
 }
 
 fn find_sibling_mediator() -> Option<PathBuf> {
@@ -136,58 +316,60 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn build_manifest(
+pub fn build_manifest(
     browser: &BrowserManifestInfo,
     mediator_path: &Path,
     chrome_extension_id: &str,
-) -> Result<String, String> {
+) -> Result<String, CliError> {
+    validate_chrome_extension_id(chrome_extension_id)?;
     let mediator_path = manifest_path_string(mediator_path)?;
-    let (allowlist_key, allowed_extension) =
-        manifest_extension_allowlist(browser, chrome_extension_id);
-    let mut manifest = json!({
-        "name": NATIVE_HOST_NAME,
-        "description": "rustab native messaging host",
-        "path": mediator_path,
-        "type": "stdio",
-    });
-    manifest[allowlist_key] = json!([allowed_extension]);
 
-    serde_json::to_string_pretty(&manifest).map_err(|e| {
-        format!(
-            "failed to render {} manifest: {e}",
-            if browser.is_firefox {
-                "Firefox"
-            } else {
-                "Chromium"
-            }
-        )
-    })
-}
-
-pub(crate) fn manifest_extension_allowlist(
-    browser: &BrowserManifestInfo,
-    chrome_extension_id: &str,
-) -> (&'static str, String) {
-    if browser.is_firefox {
-        ("allowed_extensions", FIREFOX_EXTENSION_ID.to_string())
-    } else {
-        (
-            "allowed_origins",
-            format!("chrome-extension://{chrome_extension_id}/"),
-        )
+    match browser.family {
+        ManifestFamily::Firefox => {
+            let manifest = FirefoxNativeManifest {
+                name: NATIVE_HOST_NAME,
+                description: "rustab native messaging host",
+                path: mediator_path,
+                manifest_type: "stdio",
+                allowed_extensions: [FIREFOX_EXTENSION_ID],
+            };
+            serde_json::to_string_pretty(&manifest).map_err(|error| {
+                CliError::InvalidInput(format!("failed to render Firefox manifest: {error}"))
+            })
+        }
+        ManifestFamily::Chromium => {
+            let manifest = ChromiumNativeManifest {
+                name: NATIVE_HOST_NAME,
+                description: "rustab native messaging host",
+                path: mediator_path,
+                manifest_type: "stdio",
+                allowed_origins: [format!("chrome-extension://{chrome_extension_id}/")],
+            };
+            serde_json::to_string_pretty(&manifest).map_err(|error| {
+                CliError::InvalidInput(format!("failed to render Chromium manifest: {error}"))
+            })
+        }
     }
 }
 
-pub(crate) fn manifest_target_dirs(home: &Path, browser: &BrowserManifestInfo) -> Vec<PathBuf> {
+pub fn manifest_extension_allowlist(
+    browser: &BrowserManifestInfo,
+    chrome_extension_id: &str,
+) -> (&'static str, String) {
+    match browser.family {
+        ManifestFamily::Firefox => ("allowed_extensions", FIREFOX_EXTENSION_ID.to_string()),
+        ManifestFamily::Chromium => (
+            "allowed_origins",
+            format!("chrome-extension://{chrome_extension_id}/"),
+        ),
+    }
+}
+
+pub fn manifest_target_dirs(home: &Path, browser: &BrowserManifestInfo) -> Vec<PathBuf> {
     let mut dirs = vec![home.join(browser.config_dir).join(browser.manifest_subdir)];
 
     #[cfg(target_os = "macos")]
-    if browser.name == "brave" && !browser.is_firefox {
-        // Brave on macOS does not reliably discover per-profile native
-        // messaging hosts from its branded application-support directory.
-        // Install fallback copies in the standard Chromium-family user paths
-        // so sideloaded Rustab works regardless of which lookup variant Brave
-        // uses on a given release.
+    if browser.browser == BrowserKind::Brave && browser.family == ManifestFamily::Chromium {
         dirs.push(home.join("Library/Application Support/Chromium/NativeMessagingHosts"));
         dirs.push(home.join("Library/Application Support/Google/Chrome/NativeMessagingHosts"));
     }
@@ -197,106 +379,11 @@ pub(crate) fn manifest_target_dirs(home: &Path, browser: &BrowserManifestInfo) -
     dirs
 }
 
-fn manifest_path_string(path: &Path) -> Result<&str, String> {
-    path.to_str()
-        .ok_or_else(|| format!("manifest path is not valid UTF-8: {}", path.display()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chromium_manifest_uses_custom_extension_origin() {
-        let chromium = BROWSERS
-            .iter()
-            .find(|browser| !browser.is_firefox)
-            .expect("chromium browser metadata");
-        let manifest = serde_json::from_str::<serde_json::Value>(
-            &build_manifest(
-                chromium,
-                Path::new("/usr/local/bin/rustab-mediator"),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            )
-            .expect("build manifest"),
-        )
-        .expect("parse manifest");
-
-        assert_eq!(
-            manifest,
-            json!({
-                "name": NATIVE_HOST_NAME,
-                "description": "rustab native messaging host",
-                "path": "/usr/local/bin/rustab-mediator",
-                "type": "stdio",
-                "allowed_origins": ["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"]
-            })
-        );
-    }
-
-    #[test]
-    fn firefox_manifest_uses_firefox_extension_allowlist() {
-        let firefox = BROWSERS
-            .iter()
-            .find(|browser| browser.is_firefox)
-            .expect("firefox browser metadata");
-        let manifest = serde_json::from_str::<serde_json::Value>(
-            &build_manifest(
-                firefox,
-                Path::new("/usr/local/bin/rustab-mediator"),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            )
-            .expect("build manifest"),
-        )
-        .expect("parse manifest");
-
-        assert_eq!(
-            manifest,
-            json!({
-                "name": NATIVE_HOST_NAME,
-                "description": "rustab native messaging host",
-                "path": "/usr/local/bin/rustab-mediator",
-                "type": "stdio",
-                "allowed_extensions": [FIREFOX_EXTENSION_ID]
-            })
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn brave_mac_manifest_dirs_include_fallbacks() {
-        let brave = BROWSERS
-            .iter()
-            .find(|browser| browser.name == "brave")
-            .expect("brave browser metadata");
-
-        let dirs = manifest_target_dirs(Path::new("/Users/test"), brave);
-
-        assert_eq!(
-            dirs,
-            vec![
-                PathBuf::from("/Users/test/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"),
-                PathBuf::from("/Users/test/Library/Application Support/Chromium/NativeMessagingHosts"),
-                PathBuf::from("/Users/test/Library/Application Support/Google/Chrome/NativeMessagingHosts"),
-            ]
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn orion_mac_manifest_dir_uses_orion_application_support_path() {
-        let orion = BROWSERS
-            .iter()
-            .find(|browser| browser.name == "orion")
-            .expect("orion browser metadata");
-
-        let dirs = manifest_target_dirs(Path::new("/Users/test"), orion);
-
-        assert_eq!(
-            dirs,
-            vec![PathBuf::from(
-                "/Users/test/Library/Application Support/Orion/NativeMessagingHosts"
-            ),]
-        );
-    }
+fn manifest_path_string(path: &Path) -> Result<&str, CliError> {
+    path.to_str().ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "manifest path is not valid UTF-8: {}",
+            path.display()
+        ))
+    })
 }

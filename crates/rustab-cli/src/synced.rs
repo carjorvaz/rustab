@@ -1,16 +1,46 @@
+use crate::CliError;
 #[cfg(target_os = "macos")]
 use plist::{Dictionary, Value};
+use rustab_protocol::BrowserKind;
+use serde::Serialize;
 #[cfg(target_os = "macos")]
 use serde_json::Value as JsonValue;
+use std::fmt;
+#[cfg(target_os = "macos")]
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
+pub const MAX_SYNCED_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncedSource {
+    Current,
+    Archived,
+}
+
+impl SyncedSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+impl fmt::Display for SyncedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedTab {
     pub id: String,
-    pub browser: String,
-    pub source: String,
+    pub browser: BrowserKind,
+    pub source: SyncedSource,
     pub device_id: Option<String>,
     pub window_name: Option<String>,
     pub window_id: Option<String>,
@@ -23,72 +53,123 @@ pub struct SyncedTab {
 
 pub fn list_synced_tabs(
     browser_filter: Option<&str>,
-    archived: bool,
-) -> Result<Vec<SyncedTab>, String> {
-    let home = std::env::var("HOME").map_err(|_| "$HOME not set".to_string())?;
-    list_synced_tabs_from_home(Path::new(&home), browser_filter, archived)
+    source: SyncedSource,
+) -> Result<Vec<SyncedTab>, CliError> {
+    let home = std::env::var_os("HOME").ok_or(CliError::MissingHomeDir)?;
+    list_synced_tabs_from_home(Path::new(&home), browser_filter, source)
 }
 
-fn list_synced_tabs_from_home(
+pub fn list_synced_tabs_from_home(
     home: &Path,
     browser_filter: Option<&str>,
-    archived: bool,
-) -> Result<Vec<SyncedTab>, String> {
+    source: SyncedSource,
+) -> Result<Vec<SyncedTab>, CliError> {
     match browser_filter {
-        Some("orion") | None => {
-            let tabs = list_orion_synced_tabs(home, archived)?;
-            Ok(tabs)
+        Some(filter) if filter.eq_ignore_ascii_case("orion") => {
+            list_orion_synced_tabs(home, source)
         }
-        Some(other) => Err(format!(
-            "Synced tabs are not supported for browser '{other}' yet"
-        )),
+        None => list_orion_synced_tabs(home, source),
+        Some(other) => Err(CliError::UnsupportedSyncedBrowser(other.to_string())),
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn list_orion_synced_tabs(home: &Path, archived: bool) -> Result<Vec<SyncedTab>, String> {
-    let _ = (home, archived);
-    Err("Orion synced tabs are only supported on macOS".to_string())
+fn list_orion_synced_tabs(home: &Path, source: SyncedSource) -> Result<Vec<SyncedTab>, CliError> {
+    let _ = (home, source);
+    Err(CliError::UnsupportedPlatform(
+        "Orion synced tabs are only supported on macOS",
+    ))
 }
 
 #[cfg(target_os = "macos")]
-fn list_orion_synced_tabs(home: &Path, archived: bool) -> Result<Vec<SyncedTab>, String> {
+fn list_orion_synced_tabs(home: &Path, source: SyncedSource) -> Result<Vec<SyncedTab>, CliError> {
     let defaults_dir = home.join("Library/Application Support/Orion/Defaults");
     let current_session_path = defaults_dir.join("browser_session_state.plist");
     let current_snapshot_path = defaults_dir.join(".local_named_windows.plist");
 
-    if !archived {
-        if current_session_path.is_file() {
-            let tabs = parse_orion_current_session_state(&current_session_path)?;
-            if !tabs.is_empty() {
-                return Ok(tabs);
+    match source {
+        SyncedSource::Current => {
+            if let Some(bytes) = read_bounded_file(&current_session_path, MAX_SYNCED_FILE_BYTES)? {
+                let tabs = parse_orion_current_session_state(&current_session_path, &bytes)?;
+                if !tabs.is_empty() {
+                    return Ok(tabs);
+                }
             }
-        }
 
-        if current_snapshot_path.is_file() {
-            return parse_orion_synced_snapshot(&current_snapshot_path, "current");
-        }
+            if let Some(bytes) = read_bounded_file(&current_snapshot_path, MAX_SYNCED_FILE_BYTES)? {
+                return parse_orion_synced_snapshot(
+                    &current_snapshot_path,
+                    &bytes,
+                    SyncedSource::Current,
+                );
+            }
 
-        return Ok(vec![]);
+            Ok(Vec::new())
+        }
+        SyncedSource::Archived => latest_non_empty_orion_snapshot(&defaults_dir)
+            .map(|result| result.map(|(_, tabs)| tabs).unwrap_or_default()),
     }
-
-    latest_non_empty_orion_snapshot(&defaults_dir)
-        .map(|result| result.map(|(_, tabs)| tabs).unwrap_or_default())
 }
 
 #[cfg(target_os = "macos")]
-fn parse_orion_current_session_state(path: &Path) -> Result<Vec<SyncedTab>, String> {
-    let value = Value::from_file(path).map_err(|e| {
-        format!(
-            "failed to read Orion current synced tabs from {}: {e}",
-            path.display()
-        )
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, CliError> {
+    assert!(max_bytes > 0, "file read limit must be positive");
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CliError::SyncedParse {
+                path: path.to_path_buf(),
+                reason: format!("failed to open: {error}"),
+            });
+        }
+    };
+
+    if let Ok(metadata) = file.metadata() {
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        if metadata.len() > max_bytes {
+            return Err(CliError::FileTooLarge {
+                path: path.to_path_buf(),
+                len: metadata.len(),
+                max: max_bytes,
+            });
+        }
+    }
+
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| CliError::SyncedParse {
+            path: path.to_path_buf(),
+            reason: format!("failed to read: {error}"),
+        })?;
+
+    if bytes.len() as u64 > max_bytes {
+        return Err(CliError::FileTooLarge {
+            path: path.to_path_buf(),
+            len: bytes.len() as u64,
+            max: max_bytes,
+        });
+    }
+
+    Ok(Some(bytes))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_orion_current_session_state(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Vec<SyncedTab>, CliError> {
+    let value = Value::from_reader(Cursor::new(bytes)).map_err(|error| CliError::SyncedParse {
+        path: path.to_path_buf(),
+        reason: format!("failed to read Orion current synced tabs: {error}"),
     })?;
-    let sessions = value.as_dictionary().ok_or_else(|| {
-        format!(
-            "unexpected Orion current synced tabs format in {}",
-            path.display()
-        )
+    let sessions = value.as_dictionary().ok_or_else(|| CliError::SyncedParse {
+        path: path.to_path_buf(),
+        reason: "unexpected Orion current synced tabs format".to_string(),
     })?;
 
     let mut tabs = Vec::new();
@@ -104,12 +185,11 @@ fn parse_orion_current_session_state(path: &Path) -> Result<Vec<SyncedTab>, Stri
             continue;
         };
 
-        let inner_window: JsonValue = serde_json::from_str(&window_json).map_err(|e| {
-            format!(
-                "failed to parse Orion current synced window JSON from {}: {e}",
-                path.display()
-            )
-        })?;
+        let inner_window: JsonValue =
+            serde_json::from_str(&window_json).map_err(|error| CliError::SyncedParse {
+                path: path.to_path_buf(),
+                reason: format!("failed to parse Orion current synced window JSON: {error}"),
+            })?;
 
         let window_name = preferred_window_name(window_dict, &inner_window);
         let window_id = json_string_at(&inner_window, "sessionId")
@@ -140,8 +220,8 @@ fn parse_orion_current_session_state(path: &Path) -> Result<Vec<SyncedTab>, Stri
 
             tabs.push(SyncedTab {
                 id: format!("{session_key}.{tab_id}"),
-                browser: "orion".to_string(),
-                source: "current".to_string(),
+                browser: BrowserKind::Orion,
+                source: SyncedSource::Current,
                 device_id: None,
                 window_name: window_name.clone(),
                 window_id: window_id.clone(),
@@ -163,33 +243,37 @@ fn parse_orion_current_session_state(path: &Path) -> Result<Vec<SyncedTab>, Stri
 #[cfg(target_os = "macos")]
 fn latest_non_empty_orion_snapshot(
     defaults_dir: &Path,
-) -> Result<Option<(PathBuf, Vec<SyncedTab>)>, String> {
-    let Ok(entries) = std::fs::read_dir(defaults_dir) else {
-        return Ok(None);
+) -> Result<Option<(PathBuf, Vec<SyncedTab>)>, CliError> {
+    let entries = match std::fs::read_dir(defaults_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CliError::Io(error)),
     };
 
-    let mut snapshots: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            if !name.starts_with("bk_") {
-                return None;
-            }
+    let mut snapshots: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry_result in entries {
+        let entry = entry_result?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("bk_") {
+            continue;
+        }
 
-            let path = entry.path().join(".local_named_windows.plist");
-            if !path.is_file() {
-                return None;
-            }
+        let path = entry.path().join(".local_named_windows.plist");
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
 
-            let modified = path
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-            Some((modified, path))
-        })
-        .collect();
+        let modified = metadata
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        snapshots.push((modified, path));
+    }
 
     snapshots.sort_by(|(left_time, left_path), (right_time, right_path)| {
         right_time
@@ -197,27 +281,59 @@ fn latest_non_empty_orion_snapshot(
             .then_with(|| right_path.cmp(left_path))
     });
 
+    let mut first_error: Option<CliError> = None;
+    let mut parsed_any = false;
+
     for (_, snapshot) in snapshots {
-        let tabs = parse_orion_synced_snapshot(&snapshot, "archived")?;
-        if !tabs.is_empty() {
-            return Ok(Some((snapshot, tabs)));
+        let bytes = match read_bounded_file(&snapshot, MAX_SYNCED_FILE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+
+        match parse_orion_synced_snapshot(&snapshot, &bytes, SyncedSource::Archived) {
+            Ok(tabs) => {
+                parsed_any = true;
+                if !tabs.is_empty() {
+                    return Ok(Some((snapshot, tabs)));
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
     }
 
-    Ok(None)
+    if parsed_any {
+        Ok(None)
+    } else if let Some(error) = first_error {
+        Err(error)
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn parse_orion_synced_snapshot(path: &Path, source: &str) -> Result<Vec<SyncedTab>, String> {
-    let value = Value::from_file(path).map_err(|e| {
-        format!(
-            "failed to read Orion synced tabs from {}: {e}",
-            path.display()
-        )
+fn parse_orion_synced_snapshot(
+    path: &Path,
+    bytes: &[u8],
+    source: SyncedSource,
+) -> Result<Vec<SyncedTab>, CliError> {
+    let value = Value::from_reader(Cursor::new(bytes)).map_err(|error| CliError::SyncedParse {
+        path: path.to_path_buf(),
+        reason: format!("failed to read Orion synced tabs: {error}"),
     })?;
-    let windows = value
-        .as_array()
-        .ok_or_else(|| format!("unexpected Orion synced tabs format in {}", path.display()))?;
+    let windows = value.as_array().ok_or_else(|| CliError::SyncedParse {
+        path: path.to_path_buf(),
+        reason: "unexpected Orion synced tabs format".to_string(),
+    })?;
 
     let mut tabs = Vec::new();
 
@@ -251,8 +367,8 @@ fn parse_orion_synced_snapshot(path: &Path, source: &str) -> Result<Vec<SyncedTa
 
             tabs.push(SyncedTab {
                 id,
-                browser: "orion".to_string(),
-                source: source.to_string(),
+                browser: BrowserKind::Orion,
+                source,
                 device_id: string_at(tab, "lastDeviceID"),
                 window_name: window_name.clone(),
                 window_id: window_id.clone(),
@@ -341,258 +457,5 @@ fn date_string_at(dict: &Dictionary, key: &str) -> Option<String> {
         Value::Date(value) => Some(value.to_xml_format()),
         Value::String(value) => Some(value.clone()),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[cfg(target_os = "macos")]
-    use std::time::Duration;
-
-    #[cfg(target_os = "macos")]
-    const ORION_SYNCED_TABS_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<array>
-  <dict>
-    <key>windowInfo</key>
-    <dict>
-      <key>name</key>
-      <string>Window 1</string>
-      <key>namedWindowID</key>
-      <string>B9E48D83-2884-4362-A4FD-A0747EFA6CBB</string>
-    </dict>
-    <key>tabsInfo</key>
-    <array>
-      <dict>
-        <key>iCloudTabIdentifier</key>
-        <string>321B9D93-048B-466C-8067-66129EB2A40E</string>
-        <key>lastDeviceID</key>
-        <string>WP4N747PKG</string>
-        <key>lastSynced</key>
-        <date>2025-09-24T21:51:19Z</date>
-        <key>modified</key>
-        <date>2025-08-01T06:59:46Z</date>
-        <key>title</key>
-        <string>Jan Nieuwenhuizen - Wikidata</string>
-        <key>url</key>
-        <string>https://www.wikidata.org/wiki/Q18602659</string>
-        <key>isPinned</key>
-        <false/>
-      </dict>
-    </array>
-  </dict>
-</array>
-    </plist>
-    "#;
-
-    #[cfg(target_os = "macos")]
-    const ORION_CURRENT_SESSION_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>C9E290CC-65C8-4EFA-A48A-D40E8EE65446</key>
-  <dict>
-    <key>window</key>
-    <dict>
-      <key>lastModified</key>
-      <real>1776603751.328046</real>
-      <key>namedWindowID</key>
-      <string>$null</string>
-      <key>windowId</key>
-      <integer>1</integer>
-      <key>windowName</key>
-      <string>window</string>
-      <key>window</key>
-      <string>{"title":"Window 1 — What's a foreign food your country modified and made it unrecognizable? : r/AskTheWorld","sessionId":"C9E290CC-65C8-4EFA-A48A-D40E8EE65446","tabs":[{"id":3,"title":"What's a foreign food your country modified and made it unrecognizable? : r/AskTheWorld","url":"https://www.reddit.com/r/AskTheWorld/comments/1spev7x/whats_a_foreign_food_your_country_modified_and/","pinned":false},{"id":933,"title":"rick astley - YouTube","url":"https://m.youtube.com/watch?v=dQw4w9WgXcQ","pinned":false}]}</string>
-    </dict>
-  </dict>
-</dict>
-    </plist>
-    "#;
-
-    #[cfg(target_os = "macos")]
-    const EMPTY_ORION_SYNCED_TABS_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<array/>
-    </plist>
-    "#;
-
-    #[cfg(target_os = "macos")]
-    const EMPTY_ORION_CURRENT_SESSION_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict/>
-</plist>
-    "#;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn parses_orion_synced_tabs_snapshot() {
-        let path = write_temp_fixture("parse-orion-synced-tabs", ORION_SYNCED_TABS_FIXTURE);
-        let tabs = parse_orion_synced_snapshot(&path, "current").expect("parse synced tabs");
-
-        assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[0].id, "321B9D93-048B-466C-8067-66129EB2A40E");
-        assert_eq!(tabs[0].browser, "orion");
-        assert_eq!(tabs[0].source, "current");
-        assert_eq!(tabs[0].device_id.as_deref(), Some("WP4N747PKG"));
-        assert_eq!(tabs[0].window_name.as_deref(), Some("Window 1"));
-        assert_eq!(
-            tabs[0].window_id.as_deref(),
-            Some("B9E48D83-2884-4362-A4FD-A0747EFA6CBB")
-        );
-        assert_eq!(tabs[0].title, "Jan Nieuwenhuizen - Wikidata");
-        assert_eq!(tabs[0].url, "https://www.wikidata.org/wiki/Q18602659");
-        assert!(!tabs[0].pinned);
-        assert_eq!(tabs[0].last_synced.as_deref(), Some("2025-09-24T21:51:19Z"));
-        assert_eq!(tabs[0].modified.as_deref(), Some("2025-08-01T06:59:46Z"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn parses_orion_current_session_state() {
-        let path = write_temp_fixture("parse-orion-current-session", ORION_CURRENT_SESSION_FIXTURE);
-        let tabs = parse_orion_current_session_state(&path).expect("parse current session");
-
-        assert_eq!(tabs.len(), 2);
-        assert_eq!(tabs[0].browser, "orion");
-        assert_eq!(tabs[0].source, "current");
-        assert_eq!(tabs[0].device_id, None);
-        assert_eq!(
-            tabs[0].window_name.as_deref(),
-            Some("Window 1 — What's a foreign food your country modified and made it unrecognizable? : r/AskTheWorld")
-        );
-        assert_eq!(
-            tabs[0].window_id.as_deref(),
-            Some("C9E290CC-65C8-4EFA-A48A-D40E8EE65446")
-        );
-        assert_eq!(tabs[1].id, "C9E290CC-65C8-4EFA-A48A-D40E8EE65446.933");
-        assert_eq!(tabs[1].title, "rick astley - YouTube");
-        assert_eq!(tabs[1].url, "https://m.youtube.com/watch?v=dQw4w9WgXcQ");
-        assert_eq!(tabs[1].last_synced, None);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn picks_newest_non_empty_orion_snapshot() {
-        let home = temp_home_dir("latest-non-empty-orion-snapshot");
-        let defaults_dir = home.join("Library/Application Support/Orion/Defaults");
-        std::fs::create_dir_all(defaults_dir.join("bk_136")).expect("create bk_136");
-        std::fs::write(
-            defaults_dir.join("bk_136/.local_named_windows.plist"),
-            ORION_SYNCED_TABS_FIXTURE,
-        )
-        .expect("write non-empty fixture");
-
-        std::thread::sleep(Duration::from_millis(20));
-
-        std::fs::create_dir_all(defaults_dir.join("bk_145")).expect("create bk_145");
-        std::fs::write(
-            defaults_dir.join("bk_145/.local_named_windows.plist"),
-            EMPTY_ORION_SYNCED_TABS_FIXTURE,
-        )
-        .expect("write empty fixture");
-
-        let (snapshot, tabs) = latest_non_empty_orion_snapshot(&defaults_dir)
-            .expect("discover snapshots")
-            .expect("expected synced snapshot");
-
-        assert!(snapshot.ends_with("bk_136/.local_named_windows.plist"));
-        assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[0].browser, "orion");
-        assert_eq!(tabs[0].source, "archived");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn current_orion_sync_state_does_not_fall_back_to_archived_snapshot() {
-        let home = temp_home_dir("current-orion-sync-state");
-        let defaults_dir = home.join("Library/Application Support/Orion/Defaults");
-        std::fs::create_dir_all(&defaults_dir).expect("create defaults dir");
-        std::fs::write(
-            defaults_dir.join("browser_session_state.plist"),
-            EMPTY_ORION_CURRENT_SESSION_FIXTURE,
-        )
-        .expect("write current empty fixture");
-        std::fs::create_dir_all(defaults_dir.join("bk_136")).expect("create bk_136");
-        std::fs::write(
-            defaults_dir.join("bk_136/.local_named_windows.plist"),
-            ORION_SYNCED_TABS_FIXTURE,
-        )
-        .expect("write archived fixture");
-
-        let current_tabs =
-            list_synced_tabs_from_home(&home, Some("orion"), false).expect("current synced tabs");
-        let archived_tabs =
-            list_synced_tabs_from_home(&home, Some("orion"), true).expect("archived synced tabs");
-
-        assert!(current_tabs.is_empty());
-        assert_eq!(archived_tabs.len(), 1);
-        assert_eq!(archived_tabs[0].source, "archived");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn current_orion_sync_state_prefers_browser_session_state() {
-        let home = temp_home_dir("current-orion-prefers-session-state");
-        let defaults_dir = home.join("Library/Application Support/Orion/Defaults");
-        std::fs::create_dir_all(&defaults_dir).expect("create defaults dir");
-        std::fs::write(
-            defaults_dir.join("browser_session_state.plist"),
-            ORION_CURRENT_SESSION_FIXTURE,
-        )
-        .expect("write current session fixture");
-        std::fs::write(
-            defaults_dir.join(".local_named_windows.plist"),
-            ORION_SYNCED_TABS_FIXTURE,
-        )
-        .expect("write current snapshot fixture");
-
-        let current_tabs =
-            list_synced_tabs_from_home(&home, Some("orion"), false).expect("current synced tabs");
-
-        assert_eq!(current_tabs.len(), 2);
-        assert_eq!(current_tabs[0].source, "current");
-        assert_eq!(current_tabs[1].title, "rick astley - YouTube");
-    }
-
-    #[test]
-    fn rejects_unsupported_synced_browser_filter() {
-        let error = list_synced_tabs_from_home(Path::new("/tmp"), Some("brave"), false)
-            .expect_err("expected unsupported browser error");
-        assert!(error.contains("Synced tabs are not supported for browser 'brave' yet"));
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn rejects_orion_synced_tabs_off_macos() {
-        let error = list_synced_tabs_from_home(Path::new("/tmp"), Some("orion"), false)
-            .expect_err("expected unsupported platform error");
-        assert!(error.contains("Orion synced tabs are only supported on macOS"));
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_temp_fixture(name: &str, contents: &str) -> PathBuf {
-        let dir = temp_home_dir(name);
-        let path = dir.join("fixture.plist");
-        std::fs::write(&path, contents).expect("write fixture");
-        path
-    }
-
-    #[cfg(target_os = "macos")]
-    fn temp_home_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rustab-cli-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
     }
 }

@@ -33,7 +33,12 @@ clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 
 test:
+    cargo build --workspace --bins
     cargo nextest run --workspace
+
+bench:
+    cargo build --release --workspace --bins
+    cargo run --release -p rustab-sim --example scoreboard
 
 flake-check:
     nix flake check --print-build-logs

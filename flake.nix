@@ -227,6 +227,8 @@
               lockFile = ./Cargo.lock;
             };
 
+            nativeCheckInputs = [ pkgs.nodejs ];
+
             postInstall = ''
               # Firefox native messaging host manifest
               mkdir -p $out/lib/mozilla/native-messaging-hosts

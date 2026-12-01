@@ -35,6 +35,24 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/determinate-nix-action@v3
 
-      - name: Run full validation
-        run: nix develop -c ./scripts/validate full
+      - name: Format, hygiene, version metadata, and extension JS checks
+        run: |
+          nix develop -c bash -euo pipefail -c '
+            treefmt --fail-on-change
+            ./scripts/validate hygiene
+            python3 scripts/check_versions.py --source-only
+            for file in \
+              extensions/shared/background_core.js \
+              extensions/chrome/background.js \
+              extensions/firefox/background.js \
+              extensions/orion/background.js; do
+              node --check "$file"
+            done
+            node --test extensions/shared/background_core.test.js
+          '
 
+      - name: Rust clippy
+        run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Nix flake check
+        run: nix flake check --print-build-logs

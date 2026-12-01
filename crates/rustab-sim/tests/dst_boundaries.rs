@@ -1,0 +1,1055 @@
+use clap::Parser;
+use rustab_cli::{
+    cmd_doctor_with, cmd_install_in, collect_tab_ids_from_reader, discover_sockets_in,
+    manifest_target_dirs, validate_chrome_extension_id, validate_manifest, Cli, CliError, Command,
+    DoctorEnv, MoveIndex, OutputFormat, SyncedCommand, SyncedSource,
+};
+use rustab_mediator::detect_browser_from_launch_context;
+use rustab_protocol::{
+    current_pid, is_pid_alive, prepare_socket_dir_at, validate_socket_dir, BrowserKind,
+    FramingMode, InstanceScope, ManifestFamily, MediatorPid, ProtocolError, RpcCall, RpcError,
+    RpcErrorCode, RpcRequest, RpcResponse, SocketDescriptor, TabId, TabRef, TimeoutConfig,
+    WindowId, WindowRef, BROWSERS, CHROME_EXTENSION_ID, FIREFOX_EXTENSION_ID, MAX_TIMEOUT_SECS,
+    NATIVE_HOST_NAME, ORION_CLIENT_REQUEST_TIMEOUT_HEADROOM_SECS,
+};
+use rustab_sim::{sim_seeds, SimRng, TempDir};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, Read};
+use std::process::ExitCode;
+use std::str::FromStr;
+
+struct FailingReader;
+
+impl Read for FailingReader {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "injected read error",
+        ))
+    }
+}
+
+impl BufRead for FailingReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "injected fill_buf error",
+        ))
+    }
+
+    fn consume(&mut self, _amt: usize) {}
+}
+
+#[test]
+fn browser_kind_bijection_and_properties() {
+    let all = [
+        BrowserKind::Brave,
+        BrowserKind::Chrome,
+        BrowserKind::Chromium,
+        BrowserKind::Edge,
+        BrowserKind::Firefox,
+        BrowserKind::Orion,
+        BrowserKind::Unknown,
+        BrowserKind::Vivaldi,
+        BrowserKind::Zen,
+    ];
+
+    let mut prefixes = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for kind in all {
+        let prefix = kind.prefix();
+        assert!(prefixes.insert(prefix), "duplicate prefix {prefix}");
+        assert_eq!(BrowserKind::from_prefix(prefix), Some(kind));
+
+        let name = kind.as_str();
+        assert!(names.insert(name), "duplicate name {name}");
+        assert_eq!(BrowserKind::from_str(name).unwrap(), kind);
+        assert_eq!(
+            BrowserKind::from_str(&name.to_ascii_uppercase()).unwrap(),
+            kind
+        );
+        assert_eq!(BrowserKind::from_name(name), kind);
+
+        let json = serde_json::to_string(&kind).unwrap();
+        let decoded: BrowserKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, kind);
+
+        match kind {
+            BrowserKind::Orion => assert_eq!(kind.framing_mode(), FramingMode::OrionLenient),
+            _ => assert_eq!(kind.framing_mode(), FramingMode::Strict),
+        }
+
+        match kind {
+            BrowserKind::Firefox | BrowserKind::Zen => {
+                assert_eq!(kind.manifest_family(), ManifestFamily::Firefox);
+            }
+            _ => assert_eq!(kind.manifest_family(), ManifestFamily::Chromium),
+        }
+    }
+
+    assert_eq!(BrowserKind::Unknown.prefix(), "u");
+    assert_eq!(BrowserKind::Orion.prefix(), "or");
+    assert_eq!(BrowserKind::Chromium.prefix(), "cr");
+    assert_eq!(BrowserKind::parse_known("unknown"), None);
+    assert_eq!(
+        BrowserKind::from_name("not-a-browser"),
+        BrowserKind::Unknown
+    );
+    assert!(matches!(
+        BrowserKind::from_str("not-a-browser"),
+        Err(ProtocolError::UnknownBrowser(_))
+    ));
+    assert_eq!(BrowserKind::from_prefix("zz"), None);
+}
+
+#[test]
+fn timeout_config_resolve_invariants_across_seeded_env_inputs() {
+    let all = [
+        BrowserKind::Brave,
+        BrowserKind::Chrome,
+        BrowserKind::Chromium,
+        BrowserKind::Edge,
+        BrowserKind::Firefox,
+        BrowserKind::Orion,
+        BrowserKind::Unknown,
+        BrowserKind::Vivaldi,
+        BrowserKind::Zen,
+    ];
+
+    let default_chrome = TimeoutConfig::resolve(BrowserKind::Chrome, None, None);
+    assert_eq!(default_chrome.browser_request.as_secs(), 10);
+    assert_eq!(default_chrome.client_request.as_secs(), 15);
+
+    let default_orion = TimeoutConfig::resolve(BrowserKind::Orion, None, None);
+    assert_eq!(default_orion.browser_request.as_secs(), 60);
+    assert_eq!(default_orion.client_request.as_secs(), 70);
+
+    let edge_values = [
+        "",
+        "0",
+        "1",
+        "5",
+        "10",
+        "60",
+        "3600",
+        "3601",
+        "99999999",
+        "18446744073709551615",
+        "-5",
+        "abc",
+        " 10 ",
+    ];
+
+    for seed in sim_seeds(64) {
+        let mut rng = SimRng::new(seed);
+        for &browser in &all {
+            let env_b = if rng.gen_bool(1, 5) {
+                None
+            } else if rng.gen_bool(1, 2) {
+                Some((*rng.choose(&edge_values).unwrap()).to_string())
+            } else {
+                Some(rng.gen_range_u64(0, 10_000).to_string())
+            };
+            let env_c = if rng.gen_bool(1, 5) {
+                None
+            } else if rng.gen_bool(1, 2) {
+                Some((*rng.choose(&edge_values).unwrap()).to_string())
+            } else {
+                Some(rng.gen_range_u64(0, 10_000).to_string())
+            };
+
+            let cfg = TimeoutConfig::resolve(browser, env_b.as_deref(), env_c.as_deref());
+            assert!(
+                (1..=MAX_TIMEOUT_SECS).contains(&cfg.browser_request.as_secs()),
+                "seed={seed}: browser timeout out of range for {browser} ({env_b:?}, {env_c:?})"
+            );
+            assert!(
+                cfg.client_request > cfg.browser_request,
+                "seed={seed}: client timeout must exceed browser timeout for {browser} ({env_b:?}, {env_c:?})"
+            );
+            assert!(
+                cfg.client_request.as_secs()
+                    <= MAX_TIMEOUT_SECS + ORION_CLIENT_REQUEST_TIMEOUT_HEADROOM_SECS,
+                "seed={seed}: client timeout exceeded ceiling"
+            );
+        }
+    }
+}
+
+#[test]
+fn tab_ref_window_ref_and_socket_descriptor_parsing_and_zero_pid_rejection() {
+    assert_eq!(MediatorPid::new(0), None);
+    assert!(MediatorPid::from_str("0").is_err());
+    assert!(TabRef::parse("c.0.42").is_err());
+    assert!(TabRef::parse("or.0.1").is_err());
+    assert!(WindowRef::parse("c.0.w.1").is_err());
+    assert!(WindowRef::parse("u.0.w.9").is_err());
+    assert_eq!(SocketDescriptor::parse_filename("chrome-0.sock"), None);
+    assert_eq!(SocketDescriptor::parse_filename("-123.sock"), None);
+    assert_eq!(SocketDescriptor::parse_filename("chrome-123.txt"), None);
+    assert_eq!(SocketDescriptor::parse_filename("chrome.sock"), None);
+
+    let unknown_sock = SocketDescriptor::parse_filename("mystery-88.sock").unwrap();
+    assert_eq!(unknown_sock.browser, BrowserKind::Unknown);
+    assert_eq!(unknown_sock.pid.get(), 88);
+
+    let all = [
+        BrowserKind::Brave,
+        BrowserKind::Chrome,
+        BrowserKind::Chromium,
+        BrowserKind::Edge,
+        BrowserKind::Firefox,
+        BrowserKind::Orion,
+        BrowserKind::Unknown,
+        BrowserKind::Vivaldi,
+        BrowserKind::Zen,
+    ];
+
+    for seed in sim_seeds(32) {
+        let mut rng = SimRng::new(seed);
+        for &browser in &all {
+            let pid = MediatorPid::new(rng.gen_range_u64(1, u32::MAX as u64) as u32).unwrap();
+            let tab_id = TabId(rng.next_u64());
+            let win_id = WindowId(rng.next_u64());
+
+            let scoped_tab = TabRef {
+                browser,
+                scope: InstanceScope::Pinned(pid),
+                tab_id,
+            };
+            assert_eq!(
+                TabRef::parse(&scoped_tab.to_string()).unwrap(),
+                scoped_tab,
+                "seed={seed}"
+            );
+
+            let legacy_tab = TabRef {
+                browser,
+                scope: InstanceScope::LegacySingleInstance,
+                tab_id,
+            };
+            assert_eq!(
+                TabRef::parse(&legacy_tab.to_string()).unwrap(),
+                legacy_tab,
+                "seed={seed}"
+            );
+
+            let scoped_win = WindowRef {
+                browser,
+                scope: InstanceScope::Pinned(pid),
+                window_id: win_id,
+            };
+            assert_eq!(
+                WindowRef::parse(&scoped_win.to_string()).unwrap(),
+                scoped_win,
+                "seed={seed}"
+            );
+
+            let legacy_win = WindowRef {
+                browser,
+                scope: InstanceScope::LegacySingleInstance,
+                window_id: win_id,
+            };
+            assert_eq!(
+                WindowRef::parse(&legacy_win.to_string()).unwrap(),
+                legacy_win,
+                "seed={seed}"
+            );
+
+            let desc = SocketDescriptor { browser, pid };
+            assert_eq!(
+                SocketDescriptor::parse_filename(&desc.filename()),
+                Some(desc),
+                "seed={seed}"
+            );
+        }
+    }
+
+    for bad_tab in ["", "c", "c.1.2.3", "xx.1.2", "c.abc.1", "c.-1.2", "c.1.-2"] {
+        assert!(
+            TabRef::parse(bad_tab).is_err(),
+            "expected error for {bad_tab:?}"
+        );
+    }
+    for bad_win in [
+        "",
+        "c.w",
+        "c.1.x.2",
+        "c.1.w.2.3",
+        "xx.w.1",
+        "c.w.-1",
+        "c.abc.w.1",
+    ] {
+        assert!(
+            WindowRef::parse(bad_win).is_err(),
+            "expected error for {bad_win:?}"
+        );
+    }
+}
+
+#[test]
+fn rpc_response_exclusivity_and_request_wire_contract() {
+    let both = r#"{"id":1,"result":{"ok":true},"error":"boom"}"#;
+    assert!(serde_json::from_str::<RpcResponse<Value>>(both).is_err());
+
+    let neither = r#"{"id":1}"#;
+    assert!(serde_json::from_str::<RpcResponse<Value>>(neither).is_err());
+
+    let no_id = r#"{"result":[]}"#;
+    assert!(serde_json::from_str::<RpcResponse<Value>>(no_id).is_err());
+
+    let dup_result = r#"{"id":1,"result":1,"result":2}"#;
+    assert!(serde_json::from_str::<RpcResponse<Value>>(dup_result).is_err());
+
+    let ok_resp: RpcResponse<Value> = serde_json::from_str(r#"{"id":7,"result":42}"#).unwrap();
+    assert!(matches!(
+        ok_resp.clone().into_result_for_request(8),
+        Err(ProtocolError::ResponseIdMismatch {
+            expected: 8,
+            actual: 7
+        })
+    ));
+    assert_eq!(ok_resp.into_result_for_request(7).unwrap(), Value::from(42));
+
+    assert_eq!(
+        RpcError::from_message("unknown method: list_windows").code,
+        RpcErrorCode::UnknownMethod
+    );
+    assert_eq!(
+        RpcError::from_message("request timed out").code,
+        RpcErrorCode::Timeout
+    );
+    assert_eq!(
+        RpcError::from_message("browser disconnected").code,
+        RpcErrorCode::Disconnected
+    );
+    assert_eq!(
+        RpcError::from_message("missing request id").code,
+        RpcErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        RpcError::from_message("tab_id must be an integer").code,
+        RpcErrorCode::InvalidParams
+    );
+    assert_eq!(
+        RpcError::from_message("something unexpected").code,
+        RpcErrorCode::Other
+    );
+
+    let open_minimal = RpcRequest::with_id(
+        5,
+        RpcCall::OpenTab {
+            url: "https://example.test".to_string(),
+            window_id: None,
+            active: None,
+            index: None,
+        },
+    );
+    let open_json: Value = serde_json::to_value(&open_minimal).unwrap();
+    let open_params = open_json["params"].as_object().unwrap();
+    assert!(!open_params.contains_key("window_id"));
+    assert!(!open_params.contains_key("active"));
+    assert!(!open_params.contains_key("index"));
+
+    let ping_req = RpcRequest::with_id(9, RpcCall::Ping);
+    let ping_json: Value = serde_json::to_value(&ping_req).unwrap();
+    assert_eq!(ping_json["type"], "ping");
+    assert!(ping_json.get("method").is_none());
+
+    let calls = [
+        RpcCall::ListTabs,
+        RpcCall::ListWindows,
+        RpcCall::CloseTabs {
+            tab_ids: vec![TabId(1), TabId(2)],
+        },
+        RpcCall::MoveTabs {
+            tab_ids: vec![TabId(3)],
+            window_id: WindowId(10),
+            index: None,
+        },
+        RpcCall::MoveTabs {
+            tab_ids: vec![TabId(3)],
+            window_id: WindowId(10),
+            index: Some(0),
+        },
+        RpcCall::ActivateTab { tab_id: TabId(9) },
+        RpcCall::OpenTab {
+            url: "https://example.test/a".to_string(),
+            window_id: Some(WindowId(11)),
+            active: Some(true),
+            index: Some(2),
+        },
+        RpcCall::Ping,
+    ];
+    for (idx, call) in calls.into_iter().enumerate() {
+        let req = RpcRequest::with_id(idx as u64 + 1, call);
+        let wire = serde_json::to_vec(&req).unwrap();
+        let decoded: RpcRequest = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(decoded, req);
+    }
+}
+
+#[test]
+fn launch_context_detection_macos_full_path_basename_immunity() {
+    let chrome_origin = vec![
+        "rustab-mediator".to_string(),
+        format!("chrome-extension://{CHROME_EXTENSION_ID}/"),
+    ];
+
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &chrome_origin,
+            &[
+                "/Users/zen/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+                    .to_string()
+            ],
+        ),
+        BrowserKind::Brave
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &chrome_origin,
+            &["/Users/firefox/Applications/Orion.app/Contents/MacOS/Orion".to_string()],
+        ),
+        BrowserKind::Orion
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &chrome_origin,
+            &[
+                "/Users/zen/firefox/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+                    .to_string()
+            ],
+        ),
+        BrowserKind::Chrome
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &chrome_origin,
+            &["/opt/vivaldi/vivaldi-bin".to_string()],
+        ),
+        BrowserKind::Vivaldi
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(&chrome_origin, &["/usr/bin/msedge".to_string()]),
+        BrowserKind::Edge
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &chrome_origin,
+            &["/usr/bin/chromium-browser".to_string()],
+        ),
+        BrowserKind::Chromium
+    );
+
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &[
+                "rustab-mediator".to_string(),
+                "/Users/alice/Library/Application Support/zen/NativeMessagingHosts/rustab_mediator.json"
+                    .to_string(),
+            ],
+            &[],
+        ),
+        BrowserKind::Zen
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &[
+                "rustab-mediator".to_string(),
+                "/home/alice/.mozilla/native-messaging-hosts/rustab_mediator.json".to_string(),
+            ],
+            &[],
+        ),
+        BrowserKind::Firefox
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(&[], &["/usr/lib/firefox-esr".to_string()]),
+        BrowserKind::Firefox
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(
+            &[],
+            &["/Applications/Zen.app/Contents/MacOS/zen".to_string()]
+        ),
+        BrowserKind::Zen
+    );
+    assert_eq!(
+        detect_browser_from_launch_context(&[], &[]),
+        BrowserKind::Unknown
+    );
+}
+
+#[test]
+fn clap_cli_parsing_contracts() {
+    let parsed = Cli::try_parse_from([
+        "rustab",
+        "move",
+        "--to-window",
+        "c.42.w.1",
+        "--index",
+        "-1",
+        "--verify",
+        "c.42.100",
+    ])
+    .expect("valid move command");
+    match parsed.command {
+        Command::Move {
+            to_window,
+            to_tab,
+            index,
+            verify,
+            tab_ids,
+        } => {
+            assert_eq!(to_window.as_deref(), Some("c.42.w.1"));
+            assert_eq!(to_tab, None);
+            assert_eq!(index, MoveIndex::Append);
+            assert!(verify);
+            assert_eq!(tab_ids, vec!["c.42.100"]);
+        }
+        other => panic!("unexpected command {other:?}"),
+    }
+
+    let parsed_at = Cli::try_parse_from([
+        "rustab", "move", "--to-tab", "b.10.2", "--index", "3", "b.10.1",
+    ])
+    .expect("valid move --to-tab");
+    match parsed_at.command {
+        Command::Move { index, .. } => assert_eq!(index, MoveIndex::At(3)),
+        other => panic!("unexpected command {other:?}"),
+    }
+
+    assert!(Cli::try_parse_from(["rustab", "move", "c.42.100"]).is_err());
+    assert!(Cli::try_parse_from([
+        "rustab",
+        "move",
+        "--to-window",
+        "1",
+        "--to-tab",
+        "c.1.2",
+        "c.1.3"
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from(["rustab", "move", "--to-window", "1", "--index", "-2"]).is_err());
+
+    let synced = Cli::try_parse_from([
+        "rustab",
+        "synced",
+        "list",
+        "--archived",
+        "--format",
+        "json",
+        "--browser",
+        "orion",
+    ])
+    .expect("valid synced list");
+    match synced.command {
+        Command::Synced {
+            command:
+                SyncedCommand::List {
+                    format,
+                    browser,
+                    archived,
+                },
+        } => {
+            assert_eq!(format, OutputFormat::Json);
+            assert_eq!(browser.as_deref(), Some("orion"));
+            assert!(archived);
+        }
+        other => panic!("unexpected command {other:?}"),
+    }
+}
+
+#[test]
+fn bounded_collect_tab_ids_and_error_propagation() {
+    let explicit = collect_tab_ids_from_reader(vec!["c.1.2".to_string()], FailingReader, 128)
+        .expect("explicit args bypass reader");
+    assert_eq!(explicit, vec!["c.1.2"]);
+
+    let piped = b"c.42.1\tTitle One\thttps://a.test\n\n  b.99.2\tTitle Two\n";
+    let parsed = collect_tab_ids_from_reader(Vec::new(), io::Cursor::new(piped), 256)
+        .expect("parses piped TSV");
+    assert_eq!(parsed, vec!["c.42.1", "b.99.2"]);
+
+    let oversized = vec![b'a'; 65];
+    let limit_err = collect_tab_ids_from_reader(Vec::new(), io::Cursor::new(oversized), 64)
+        .expect_err("must enforce max_bytes");
+    assert!(matches!(
+        limit_err,
+        CliError::InputLimitExceeded { max_bytes: 64 }
+    ));
+
+    let io_err = collect_tab_ids_from_reader(Vec::new(), FailingReader, 128)
+        .expect_err("must propagate reader I/O errors");
+    assert!(matches!(io_err, CliError::Io(_)));
+}
+
+#[test]
+fn socket_dir_permissions_discovery_and_is_pid_alive() {
+    assert!(is_pid_alive(current_pid()));
+    assert!(!is_pid_alive(MediatorPid::new(u32::MAX).unwrap()));
+
+    let tmp = TempDir::new("sock-dir");
+    let sock_dir = tmp.path().join("rustab-sockets");
+
+    let empty =
+        discover_sockets_in(&sock_dir, None, |_| true).expect("missing socket dir returns empty");
+    assert!(empty.is_empty());
+
+    prepare_socket_dir_at(&sock_dir).expect("prepare_socket_dir_at creates 0700 dir");
+    validate_socket_dir(&sock_dir).expect("validate_socket_dir passes on 0700");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            validate_socket_dir(&sock_dir),
+            Err(ProtocolError::UnsafeSocketDir { .. })
+        ));
+        assert!(matches!(
+            discover_sockets_in(&sock_dir, None, |_| true),
+            Err(CliError::Protocol(ProtocolError::UnsafeSocketDir { .. }))
+        ));
+
+        prepare_socket_dir_at(&sock_dir).expect("prepare_socket_dir_at re-hardens to 0700");
+        let hardened = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(hardened, 0o700);
+
+        let symlink_path = tmp.path().join("sock-symlink");
+        std::os::unix::fs::symlink(&sock_dir, &symlink_path).unwrap();
+        assert!(matches!(
+            validate_socket_dir(&symlink_path),
+            Err(ProtocolError::UnsafeSocketDir { .. })
+        ));
+    }
+
+    std::fs::write(sock_dir.join("chrome-100.sock"), b"").unwrap();
+    std::fs::write(sock_dir.join("brave-200.sock"), b"").unwrap();
+    std::fs::write(sock_dir.join("firefox-300.sock"), b"").unwrap();
+    std::fs::write(sock_dir.join("chrome-0.sock"), b"").unwrap();
+    std::fs::write(sock_dir.join("notes.txt"), b"").unwrap();
+
+    let alive_only = discover_sockets_in(&sock_dir, None, |pid| pid.get() != 200)
+        .expect("discover alive sockets");
+    assert_eq!(alive_only.len(), 2);
+    assert_eq!(alive_only[0].browser, BrowserKind::Chrome);
+    assert_eq!(alive_only[0].pid.get(), 100);
+    assert_eq!(alive_only[1].browser, BrowserKind::Firefox);
+    assert_eq!(alive_only[1].pid.get(), 300);
+
+    let filtered = discover_sockets_in(&sock_dir, Some(BrowserKind::Firefox), |_| true)
+        .expect("discover filtered");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].browser, BrowserKind::Firefox);
+}
+
+#[test]
+fn install_atomic_manifests_extension_id_validation_and_doctor_manifest_checks() {
+    assert!(validate_chrome_extension_id(CHROME_EXTENSION_ID).is_ok());
+    assert!(validate_chrome_extension_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_ok());
+    assert!(validate_chrome_extension_id("pppppppppppppppppppppppppppppppp").is_ok());
+    for invalid in [
+        "",
+        "short",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaq",
+        "12345678901234567890123456789012",
+    ] {
+        assert!(matches!(
+            validate_chrome_extension_id(invalid),
+            Err(CliError::InvalidChromeExtensionId(_))
+        ));
+    }
+
+    let tmp = TempDir::new("install-doctor");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mediator_path = tmp.path().join("rustab-mediator");
+    std::fs::write(&mediator_path, b"#!/bin/sh\n").unwrap();
+
+    let empty_err = cmd_install_in(
+        &home,
+        &mediator_path,
+        None,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .expect_err("empty home must fail with NoBrowsersDetected");
+    assert!(matches!(empty_err, CliError::NoBrowsersDetected));
+
+    let chrome_spec = BrowserKind::Chrome.manifest_spec().unwrap();
+    let firefox_spec = BrowserKind::Firefox.manifest_spec().unwrap();
+    std::fs::create_dir_all(home.join(chrome_spec.config_dir)).unwrap();
+    std::fs::create_dir_all(home.join(firefox_spec.config_dir)).unwrap();
+    if let Some(orion_spec) = BrowserKind::Orion.manifest_spec() {
+        std::fs::create_dir_all(home.join(orion_spec.config_dir)).unwrap();
+    }
+
+    let mut install_out = Vec::new();
+    let mut install_err = Vec::new();
+    let code = cmd_install_in(
+        &home,
+        &mediator_path,
+        None,
+        &mut install_out,
+        &mut install_err,
+    )
+    .expect("cmd_install_in succeeds");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(install_err.is_empty());
+
+    let out_str = String::from_utf8(install_out).unwrap();
+    assert!(out_str.contains("nix build .#chrome-extension .#orion-extension"));
+    assert!(out_str.contains("extensions/firefox-signed/"));
+
+    let chrome_manifest_dir = manifest_target_dirs(&home, chrome_spec).remove(0);
+    let chrome_manifest = chrome_manifest_dir.join(format!("{NATIVE_HOST_NAME}.json"));
+    let chrome_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&chrome_manifest).unwrap()).unwrap();
+    assert_eq!(chrome_json["name"], NATIVE_HOST_NAME);
+    assert_eq!(chrome_json["type"], "stdio");
+    assert_eq!(
+        chrome_json["allowed_origins"][0],
+        format!("chrome-extension://{CHROME_EXTENSION_ID}/")
+    );
+
+    for entry in std::fs::read_dir(&chrome_manifest_dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().contains(".tmp."),
+            "leftover temp file in manifest dir: {name:?}"
+        );
+    }
+
+    let firefox_manifest = manifest_target_dirs(&home, firefox_spec)
+        .remove(0)
+        .join(format!("{NATIVE_HOST_NAME}.json"));
+    let firefox_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&firefox_manifest).unwrap()).unwrap();
+    assert_eq!(firefox_json["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
+
+    let warnings = validate_manifest(
+        &chrome_manifest,
+        chrome_spec,
+        Some(&mediator_path),
+        CHROME_EXTENSION_ID,
+    )
+    .expect("installed chrome manifest validates cleanly");
+    assert!(warnings.is_empty());
+
+    let other_mediator = tmp.path().join("other-mediator");
+    std::fs::write(&other_mediator, b"#!/bin/sh\n").unwrap();
+    let mismatch_warnings = validate_manifest(
+        &chrome_manifest,
+        chrome_spec,
+        Some(&other_mediator),
+        CHROME_EXTENSION_ID,
+    )
+    .expect("mismatched sibling mediator is a warning");
+    assert_eq!(mismatch_warnings.len(), 1);
+
+    let custom_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let wrong_id_errs = validate_manifest(
+        &chrome_manifest,
+        chrome_spec,
+        Some(&mediator_path),
+        custom_id,
+    )
+    .expect_err("wrong allowlist ID must error");
+    assert!(wrong_id_errs[0].contains("allowed_origins"));
+
+    let mut reinstall_out = Vec::new();
+    cmd_install_in(
+        &home,
+        &mediator_path,
+        Some(custom_id),
+        &mut reinstall_out,
+        &mut Vec::new(),
+    )
+    .expect("reinstall with custom ID overwrites atomically");
+    assert!(validate_manifest(
+        &chrome_manifest,
+        chrome_spec,
+        Some(&mediator_path),
+        custom_id,
+    )
+    .is_ok());
+
+    let bad_manifest = tmp.path().join("bad.json");
+    std::fs::write(&bad_manifest, b"{not json").unwrap();
+    assert!(validate_manifest(&bad_manifest, chrome_spec, None, CHROME_EXTENSION_ID).is_err());
+
+    let _ = BROWSERS;
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_macos_orion_mv2_vs_mv3_extension_checks() {
+    use rustab_sim::{run_paused_async, SimNetwork};
+
+    run_paused_async(async {
+        let tmp = TempDir::new("orion-doctor");
+        let home = tmp.path().join("home");
+        let sock_dir = tmp.path().join("socks");
+        prepare_socket_dir_at(&sock_dir).unwrap();
+
+        let orion_spec = BrowserKind::Orion.manifest_spec().unwrap();
+        std::fs::create_dir_all(home.join(orion_spec.config_dir)).unwrap();
+        let mediator = tmp.path().join("rustab-mediator");
+        std::fs::write(&mediator, b"#!/bin/sh\n").unwrap();
+        cmd_install_in(&home, &mediator, None, &mut Vec::new(), &mut Vec::new()).unwrap();
+
+        let ext_manifest = home
+            .join("Library/Application Support/Orion/Defaults/Extensions")
+            .join(CHROME_EXTENSION_ID)
+            .join("manifest.json");
+        std::fs::create_dir_all(ext_manifest.parent().unwrap()).unwrap();
+
+        let net = SimNetwork::new(11);
+        let (transport, _handle) = net.start();
+        let env = DoctorEnv {
+            socket_dir: sock_dir.clone(),
+            home: Some(home.clone()),
+            current_mediator: Some(mediator.clone()),
+            chrome_extension_id: CHROME_EXTENSION_ID.to_string(),
+        };
+
+        std::fs::write(
+            &ext_manifest,
+            r#"{"manifest_version":3,"background":{"service_worker":"background.js"}}"#,
+        )
+        .unwrap();
+        let mut mv3_out = Vec::new();
+        let mv3_code = cmd_doctor_with(
+            &transport,
+            &env,
+            Some(&[]),
+            Some(BrowserKind::Orion),
+            &mut mv3_out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mv3_code, ExitCode::FAILURE);
+        let mv3_text = String::from_utf8(mv3_out).unwrap();
+        assert!(mv3_text.contains("Manifest V3 service-worker build"));
+        assert!(mv3_text.contains("nix build .#chrome-extension .#orion-extension"));
+
+        std::fs::write(
+            &ext_manifest,
+            r#"{"manifest_version":2,"background":{"scripts":["background_core.js","background.js"]}}"#,
+        )
+        .unwrap();
+        let mut mv2_out = Vec::new();
+        let _ = cmd_doctor_with(
+            &transport,
+            &env,
+            Some(&[]),
+            Some(BrowserKind::Orion),
+            &mut mv2_out,
+        )
+        .await
+        .unwrap();
+        let mv2_text = String::from_utf8(mv2_out).unwrap();
+        assert!(mv2_text.contains("Manifest V2 background-page build"));
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
+    use plist::{Dictionary, Value as PlistValue};
+    use rustab_cli::{cmd_synced_list_from_home, list_synced_tabs_from_home};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new("orion-synced");
+    let home = tmp.path();
+    let defaults = home.join("Library/Application Support/Orion/Defaults");
+    std::fs::create_dir_all(&defaults).unwrap();
+
+    assert!(matches!(
+        list_synced_tabs_from_home(home, Some("chrome"), SyncedSource::Current),
+        Err(CliError::UnsupportedSyncedBrowser(_))
+    ));
+
+    let inner_json = serde_json::json!({
+        "sessionId": "win-session-1",
+        "title": "Fallback Title",
+        "tabs": [
+            { "id": 10, "title": "Alpha", "url": "https://alpha.test", "pinned": true },
+            { "id": 11, "title": "", "url": "" },
+            { "id": "str-12", "title": "Beta", "url": "https://beta.test", "pinned": false }
+        ]
+    })
+    .to_string();
+    let mut win_dict = Dictionary::new();
+    win_dict.insert("window".to_string(), PlistValue::String(inner_json));
+    win_dict.insert(
+        "windowName".to_string(),
+        PlistValue::String("window".to_string()),
+    );
+    let mut session_dict = Dictionary::new();
+    session_dict.insert("window".to_string(), PlistValue::Dictionary(win_dict));
+    let mut root_dict = Dictionary::new();
+    root_dict.insert("sessA".to_string(), PlistValue::Dictionary(session_dict));
+
+    let session_path = defaults.join("browser_session_state.plist");
+    PlistValue::Dictionary(root_dict)
+        .to_file_binary(&session_path)
+        .unwrap();
+
+    let current_tabs = list_synced_tabs_from_home(home, Some("orion"), SyncedSource::Current)
+        .expect("parses current session state plist");
+    assert_eq!(current_tabs.len(), 2);
+    assert_eq!(current_tabs[0].id, "sessA.10");
+    assert_eq!(
+        current_tabs[0].window_name.as_deref(),
+        Some("Fallback Title")
+    );
+    assert!(current_tabs[0].pinned);
+    assert_eq!(current_tabs[1].id, "sessA.str-12");
+
+    let bk_good = defaults.join("bk_2026_01");
+    let bk_empty = defaults.join("bk_2026_02");
+    let bk_corrupt = defaults.join("bk_2026_03");
+    std::fs::create_dir_all(&bk_good).unwrap();
+    std::fs::create_dir_all(&bk_empty).unwrap();
+    std::fs::create_dir_all(&bk_corrupt).unwrap();
+
+    let mut win_info = Dictionary::new();
+    win_info.insert(
+        "name".to_string(),
+        PlistValue::String("Work Window".to_string()),
+    );
+    win_info.insert(
+        "namedWindowID".to_string(),
+        PlistValue::String("nw-1".to_string()),
+    );
+
+    let mut tab_a = Dictionary::new();
+    tab_a.insert(
+        "iCloudTabIdentifier".to_string(),
+        PlistValue::String("tab-b".to_string()),
+    );
+    tab_a.insert(
+        "title".to_string(),
+        PlistValue::String("Same Title".to_string()),
+    );
+    tab_a.insert(
+        "url".to_string(),
+        PlistValue::String("https://b.test".to_string()),
+    );
+    tab_a.insert(
+        "lastDeviceID".to_string(),
+        PlistValue::String("dev-1".to_string()),
+    );
+    tab_a.insert(
+        "lastSynced".to_string(),
+        PlistValue::String("2026-01-02T00:00:00Z".to_string()),
+    );
+    tab_a.insert("isPinned".to_string(), PlistValue::Boolean(true));
+
+    let mut tab_b = Dictionary::new();
+    tab_b.insert(
+        "iCloudTabIdentifier".to_string(),
+        PlistValue::String("tab-a".to_string()),
+    );
+    tab_b.insert(
+        "title".to_string(),
+        PlistValue::String("Same Title".to_string()),
+    );
+    tab_b.insert(
+        "url".to_string(),
+        PlistValue::String("https://a.test".to_string()),
+    );
+    tab_b.insert(
+        "lastSynced".to_string(),
+        PlistValue::String("2026-01-02T00:00:00Z".to_string()),
+    );
+
+    let mut win_entry = Dictionary::new();
+    win_entry.insert("windowInfo".to_string(), PlistValue::Dictionary(win_info));
+    win_entry.insert(
+        "tabsInfo".to_string(),
+        PlistValue::Array(vec![
+            PlistValue::Dictionary(tab_a),
+            PlistValue::Dictionary(tab_b),
+        ]),
+    );
+
+    let good_path = bk_good.join(".local_named_windows.plist");
+    let empty_path = bk_empty.join(".local_named_windows.plist");
+    let corrupt_path = bk_corrupt.join(".local_named_windows.plist");
+
+    PlistValue::Array(vec![PlistValue::Dictionary(win_entry)])
+        .to_file_binary(&good_path)
+        .unwrap();
+    PlistValue::Array(Vec::new())
+        .to_file_binary(&empty_path)
+        .unwrap();
+    std::fs::write(&corrupt_path, b"corrupt-not-a-plist-payload").unwrap();
+
+    let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&good_path)
+        .unwrap()
+        .set_modified(base_time + Duration::from_secs(100))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&empty_path)
+        .unwrap()
+        .set_modified(base_time + Duration::from_secs(200))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&corrupt_path)
+        .unwrap()
+        .set_modified(base_time + Duration::from_secs(300))
+        .unwrap();
+
+    let mut json_out = Vec::new();
+    let code = cmd_synced_list_from_home(
+        home,
+        OutputFormat::Json,
+        Some("orion"),
+        SyncedSource::Archived,
+        &mut json_out,
+    )
+    .expect("archived fallback skips corrupt newest and empty archives");
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    let rows: Value = serde_json::from_slice(&json_out).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], "tab-a");
+    assert_eq!(arr[1]["id"], "tab-b");
+    assert_eq!(arr[0]["source"], "archived");
+    assert_eq!(arr[0]["kind"], "synced");
+    assert_eq!(arr[1]["pinned"], true);
+
+    std::fs::remove_file(&good_path).unwrap();
+    std::fs::remove_file(&empty_path).unwrap();
+    assert!(matches!(
+        list_synced_tabs_from_home(home, Some("orion"), SyncedSource::Archived),
+        Err(CliError::SyncedParse { .. })
+    ));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_synced_returns_unsupported_platform() {
+    use rustab_cli::list_synced_tabs_from_home;
+    let tmp = TempDir::new("non-macos-synced");
+    assert!(matches!(
+        list_synced_tabs_from_home(tmp.path(), Some("orion"), SyncedSource::Current),
+        Err(CliError::UnsupportedPlatform(_))
+    ));
+}
