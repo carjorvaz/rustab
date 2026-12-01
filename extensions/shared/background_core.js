@@ -1,11 +1,46 @@
-// rustab - shared browser-extension background implementation.
-// Wrappers provide the browser API object and keepalive behavior.
-
 (function (global) {
   "use strict";
 
+  const MUTATING_METHODS = new Set([
+    "move_tabs",
+    "close_tabs",
+    "activate_tab",
+    "open_tab",
+  ]);
+
+  function createMutationQueue() {
+    let tail = null;
+
+    function runTask(task) {
+      try {
+        return Promise.resolve(task());
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
+
+    return function enqueue(task) {
+      const execution =
+        tail === null ? runTask(task) : tail.then(() => runTask(task));
+      const settled = execution.then(
+        () => {
+          if (tail === settled) {
+            tail = null;
+          }
+        },
+        () => {
+          if (tail === settled) {
+            tail = null;
+          }
+        },
+      );
+      tail = settled;
+      return settled;
+    };
+  }
+
   function createRustabBackground(options) {
-    const api = options.api;
+    const api = options?.api;
     if (!api) {
       throw new Error("rustab: browser extension API is unavailable");
     }
@@ -18,10 +53,50 @@
       periodInMinutes: 0.4,
     };
 
-    let port = null;
-    let reconnectTimer = null;
+    let connectionState = { kind: "disconnected" };
+
+    function isPortConnected(targetPort) {
+      return (
+        connectionState.kind === "connected" &&
+        connectionState.port === targetPort
+      );
+    }
+
+    function clearReconnect() {
+      if (connectionState.kind !== "reconnect_scheduled") return;
+
+      clearTimeout(connectionState.timerId);
+      connectionState = { kind: "disconnected" };
+    }
+
+    function scheduleReconnect() {
+      if (connectionState.kind !== "disconnected") return;
+
+      const timerId = setTimeout(() => {
+        if (
+          connectionState.kind !== "reconnect_scheduled" ||
+          connectionState.timerId !== timerId
+        ) {
+          return;
+        }
+        connectionState = { kind: "disconnected" };
+        connect();
+      }, reconnectDelayMs);
+
+      connectionState = { kind: "reconnect_scheduled", timerId };
+    }
+
+    function disconnectPort(targetPort) {
+      if (!isPortConnected(targetPort)) return;
+
+      connectionState = { kind: "disconnected" };
+      scheduleReconnect();
+    }
+
     function connect() {
-      if (port) return;
+      if (connectionState.kind === "connected") return;
+
+      clearReconnect();
 
       let connectedPort;
       try {
@@ -32,49 +107,60 @@
         return;
       }
 
-      port = connectedPort;
+      connectionState = { kind: "connected", port: connectedPort };
+      const enqueueMutation = createMutationQueue();
 
       console.log("rustab: connected to native host");
 
-      connectedPort.onMessage.addListener(handleMessage);
+      connectedPort.onMessage.addListener((msg) => {
+        handleMessage(connectedPort, msg, enqueueMutation);
+      });
 
       connectedPort.onDisconnect.addListener(() => {
         const err = api.runtime.lastError?.message || "unknown reason";
         console.warn("rustab: native host disconnected:", err);
-        if (port === connectedPort) {
-          port = null;
-          scheduleReconnect();
-        }
+        disconnectPort(connectedPort);
       });
     }
 
-    function scheduleReconnect() {
-      if (reconnectTimer !== null) return;
+    function handleMessage(targetPort, msg, enqueueMutation) {
+      if (!isPortConnected(targetPort)) {
+        return;
+      }
 
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connect();
-      }, reconnectDelayMs);
-    }
+      if (msg === null || typeof msg !== "object" || Array.isArray(msg)) {
+        console.warn("rustab: ignoring invalid message");
+        return;
+      }
 
-    function clearReconnect() {
-      if (reconnectTimer === null) return;
-
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-
-    function handleMessage(msg) {
       const { id, method, params } = msg;
 
       if (!method) {
         if (msg.type === "ping") {
-          safeSend({ id, result: { pong: true, timestamp: Date.now() } });
+          safeSend(targetPort, {
+            id,
+            result: { pong: true, timestamp: Date.now() },
+          });
         }
         return;
       }
 
-      executeMethod(id, method, params || {});
+      const normalizedParams =
+        params !== null && typeof params === "object" && !Array.isArray(params)
+          ? params
+          : {};
+
+      if (MUTATING_METHODS.has(method)) {
+        enqueueMutation(() => {
+          if (!isPortConnected(targetPort)) {
+            return;
+          }
+          return executeMethod(targetPort, id, method, normalizedParams);
+        });
+        return;
+      }
+
+      executeMethod(targetPort, id, method, normalizedParams);
     }
 
     function summarizeTab(tab) {
@@ -112,7 +198,7 @@
       }
     }
 
-    async function executeMethod(id, method, params) {
+    async function executeMethod(targetPort, id, method, params) {
       try {
         let result;
 
@@ -135,7 +221,10 @@
           case "close_tabs": {
             const ids = params.tab_ids;
             if (!Array.isArray(ids) || ids.length === 0) {
-              safeSend({ id, error: "tab_ids must be a non-empty array" });
+              safeSend(targetPort, {
+                id,
+                error: "tab_ids must be a non-empty array",
+              });
               return;
             }
             ids.forEach((tabId) => requireInteger(tabId, "tab_ids entries"));
@@ -156,7 +245,7 @@
           case "activate_tab": {
             const tabId = params.tab_id;
             if (typeof tabId !== "number") {
-              safeSend({ id, error: "tab_id must be a number" });
+              safeSend(targetPort, { id, error: "tab_id must be a number" });
               return;
             }
             requireInteger(tabId, "tab_id");
@@ -170,7 +259,10 @@
           case "open_tab": {
             const url = params.url;
             if (typeof url !== "string" || url.length === 0) {
-              safeSend({ id, error: "url must be a non-empty string" });
+              safeSend(targetPort, {
+                id,
+                error: "url must be a non-empty string",
+              });
               return;
             }
 
@@ -192,7 +284,10 @@
           case "move_tabs": {
             const ids = params.tab_ids;
             if (!Array.isArray(ids) || ids.length === 0) {
-              safeSend({ id, error: "tab_ids must be a non-empty array" });
+              safeSend(targetPort, {
+                id,
+                error: "tab_ids must be a non-empty array",
+              });
               return;
             }
             ids.forEach((tabId) => requireInteger(tabId, "tab_ids entries"));
@@ -206,10 +301,12 @@
             let nextIndex = index;
             for (const tabId of ids) {
               try {
-                movedTabs.push(await api.tabs.move(tabId, {
-                  windowId: params.window_id,
-                  index: nextIndex,
-                }));
+                movedTabs.push(
+                  await api.tabs.move(tabId, {
+                    windowId: params.window_id,
+                    index: nextIndex,
+                  }),
+                );
                 if (nextIndex !== -1) {
                   nextIndex += 1;
                 }
@@ -227,31 +324,27 @@
           }
 
           default:
-            safeSend({ id, error: `unknown method: ${method}` });
+            safeSend(targetPort, { id, error: `unknown method: ${method}` });
             return;
         }
 
-        safeSend({ id, result });
+        safeSend(targetPort, { id, result });
       } catch (e) {
-        safeSend({ id, error: e.message || String(e) });
+        safeSend(targetPort, { id, error: e?.message || String(e) });
       }
     }
 
-    function safeSend(msg) {
-      const sendingPort = port;
-      if (!sendingPort) {
+    function safeSend(targetPort, msg) {
+      if (!isPortConnected(targetPort)) {
         console.warn("rustab: cannot send, port disconnected");
         return;
       }
 
       try {
-        sendingPort.postMessage(msg);
+        targetPort.postMessage(msg);
       } catch (e) {
         console.error("rustab: send failed:", e);
-        if (port === sendingPort) {
-          port = null;
-          scheduleReconnect();
-        }
+        disconnectPort(targetPort);
       }
     }
 
@@ -261,8 +354,10 @@
       });
 
       api.alarms.onAlarm.addListener((alarm) => {
-        if (alarm.name === keepaliveAlarm.name && !port) {
-          clearReconnect();
+        if (
+          alarm?.name === keepaliveAlarm.name &&
+          connectionState.kind !== "connected"
+        ) {
           connect();
         }
       });
@@ -274,7 +369,11 @@
     connect();
     return {
       connect,
-      state: () => ({ connected: Boolean(port), reconnectPending: reconnectTimer !== null }),
+      state: () => ({
+        connected: connectionState.kind === "connected",
+        reconnectPending: connectionState.kind === "reconnect_scheduled",
+      }),
+      connectionKind: () => connectionState.kind,
     };
   }
 

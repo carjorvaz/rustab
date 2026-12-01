@@ -8,7 +8,7 @@ Rules for coding agents operating in `rustab`.
 - Put all browser-extension and wire-contract verification in **deterministic simulation and differential tests** (`extensions/shared/background_core.test.js` and the Rust<->Node differential suite in `crates/rustab-sim`).
 
 ## Code Hygiene
-- **Zero code comments**: do not write `//`, `///`, `//!`, or `/* */` comments in Rust or JS source files.
+- **Zero code comments**: do not write `//`, `///`, `//!`, or `/* */` comments in Rust or JS source files (enforced by `./scripts/validate hygiene` across all Rust crates and extension JS files).
 - **No cruft folders**: do not create standalone documentation folders or `.skills/` directories; keep user/packager instructions in `README.md` and agent rules here.
 
 ## Architecture & TigerStyle

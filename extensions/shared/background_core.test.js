@@ -33,6 +33,16 @@ function flush() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -1291,6 +1301,544 @@ test("reconnect coalescing, keepalive alarm preemption, and stale-port isolation
   assert.equal(core.clock.pendingCount(), 1);
   core.clock.fireNext();
   assert.equal(core.ports.length, 3);
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+});
+
+test("explicit connection FSM forbids simultaneous port and reconnect timer across lifecycle interleavings", () => {
+  const core = loadCore({ failConnectRemaining: 1 });
+  const background = core.createRustabBackground({
+    api: core.api,
+    keepalive: true,
+    reconnectDelayMs: 750,
+  });
+
+  assert.deepEqual(state(background), { connected: false, reconnectPending: true });
+  assert.equal(background.connectionKind(), "reconnect_scheduled");
+  assert.equal(core.clock.pendingCount(), 1);
+  assert.equal(core.ports.length, 0);
+
+  core.api.runtime.onInstalled.emit();
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+  assert.equal(background.connectionKind(), "connected");
+  assert.equal(core.clock.pendingCount(), 0);
+  assert.equal(core.ports.length, 1);
+
+  core.api.runtime.onInstalled.emit();
+  core.api.runtime.onStartup.emit();
+  core.alarmListeners[0]({ name: "rustab-keepalive" });
+  background.connect();
+  assert.equal(core.ports.length, 1);
+  assert.equal(core.clock.pendingCount(), 0);
+  assert.equal(background.connectionKind(), "connected");
+
+  core.ports[0].onDisconnect.emit();
+  assert.deepEqual(state(background), { connected: false, reconnectPending: true });
+  assert.equal(background.connectionKind(), "reconnect_scheduled");
+  assert.equal(core.clock.pendingCount(), 1);
+
+  core.runtimeState.failConnectRemaining = 1;
+  core.api.runtime.onStartup.emit();
+  assert.deepEqual(state(background), { connected: false, reconnectPending: true });
+  assert.equal(background.connectionKind(), "reconnect_scheduled");
+  assert.equal(core.clock.pendingCount(), 1);
+  assert.equal(core.ports.length, 1);
+
+  core.api.runtime.onStartup.emit();
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+  assert.equal(background.connectionKind(), "connected");
+  assert.equal(core.clock.pendingCount(), 0);
+  assert.equal(core.ports.length, 2);
+
+  core.ports[0].onDisconnect.emit();
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+  assert.equal(core.clock.pendingCount(), 0);
+
+  core.ports[1].onDisconnect.emit();
+  assert.equal(core.clock.pendingCount(), 1);
+  core.alarmListeners[0]({ name: "rustab-keepalive" });
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+  assert.equal(background.connectionKind(), "connected");
+  assert.equal(core.clock.pendingCount(), 0);
+  assert.equal(core.ports.length, 3);
+
+  for (let seed = 1; seed <= 100; seed += 1) {
+    const rng = mulberry32(seed + 10000);
+    const keepalive = seed % 2 === 0;
+    const fuzzCore = loadCore({ failConnectRemaining: rng.chance(0.3) ? 1 : 0 });
+    const fuzzBg = fuzzCore.createRustabBackground({
+      api: fuzzCore.api,
+      keepalive,
+      reconnectDelayMs: 500,
+    });
+    let activePort = fuzzCore.ports.length > 0 ? fuzzCore.ports[0] : null;
+    let pingId = 1;
+
+    function checkInvariants(stepLabel) {
+      const current = state(fuzzBg);
+      assert.equal(
+        current.connected && current.reconnectPending,
+        false,
+        `seed ${seed} ${stepLabel}: port and reconnect timer must never coexist`,
+      );
+      assert.equal(
+        current.connected !== current.reconnectPending,
+        true,
+        `seed ${seed} ${stepLabel}: FSM must be connected or reconnect_scheduled`,
+      );
+      assert.equal(
+        fuzzBg.connectionKind(),
+        current.connected ? "connected" : "reconnect_scheduled",
+        `seed ${seed} ${stepLabel}: tagged connectionKind mismatch`,
+      );
+      assert.equal(
+        fuzzCore.clock.pendingCount(),
+        current.reconnectPending ? 1 : 0,
+        `seed ${seed} ${stepLabel}: pending timer count mismatch`,
+      );
+    }
+
+    checkInvariants("init");
+
+    for (let step = 0; step < 60; step += 1) {
+      fuzzCore.clock.tick(10);
+      const event = rng.pick([
+        "onInstalled",
+        "onStartup",
+        "keepalive_alarm",
+        "other_alarm",
+        "timer",
+        "disconnect_active",
+        "disconnect_stale",
+        "send_fail",
+        "direct_connect",
+      ]);
+
+      const shouldFail = rng.chance(0.25);
+      if (
+        event === "onInstalled" ||
+        event === "onStartup" ||
+        event === "keepalive_alarm" ||
+        event === "timer" ||
+        event === "direct_connect"
+      ) {
+        if (!state(fuzzBg).connected && shouldFail) {
+          fuzzCore.runtimeState.failConnectRemaining = 1;
+        }
+      }
+
+      const portsBefore = fuzzCore.ports.length;
+
+      if (event === "onInstalled") {
+        fuzzCore.api.runtime.onInstalled.emit();
+      } else if (event === "onStartup") {
+        fuzzCore.api.runtime.onStartup.emit();
+      } else if (event === "keepalive_alarm" && keepalive) {
+        fuzzCore.alarmListeners[0]({ name: "rustab-keepalive" });
+      } else if (event === "other_alarm" && keepalive) {
+        fuzzCore.alarmListeners[0]({ name: "unrelated-alarm" });
+      } else if (event === "timer" && fuzzCore.clock.pendingCount() > 0) {
+        fuzzCore.clock.fireNext();
+      } else if (event === "disconnect_active" && activePort !== null) {
+        activePort.onDisconnect.emit();
+      } else if (event === "disconnect_stale" && fuzzCore.ports.length > 1) {
+        const stale = fuzzCore.ports[rng.int(0, fuzzCore.ports.length - 2)];
+        if (stale !== activePort) {
+          stale.onDisconnect.emit();
+        }
+      } else if (event === "send_fail" && state(fuzzBg).connected && activePort !== null) {
+        activePort.failPostMessage = true;
+        activePort.onMessage.emit({ id: pingId, type: "ping" });
+        pingId += 1;
+      } else if (event === "direct_connect") {
+        fuzzBg.connect();
+      }
+
+      if (fuzzCore.ports.length > portsBefore) {
+        activePort = fuzzCore.ports[fuzzCore.ports.length - 1];
+      } else if (!state(fuzzBg).connected) {
+        activePort = null;
+      }
+
+      checkInvariants(`step ${step} (${event})`);
+
+      if (state(fuzzBg).connected && activePort !== null) {
+        const beforeCount = activePort.messages.length;
+        const id = pingId;
+        pingId += 1;
+        activePort.onMessage.emit({ id, type: "ping" });
+        assert.equal(activePort.messages.length, beforeCount + 1);
+        assert.deepEqual(activePort.messages[activePort.messages.length - 1], {
+          id,
+          result: { pong: true, timestamp: fuzzCore.clock.now() },
+        });
+      }
+    }
+  }
+});
+
+test("port-bound safeSend drops in-flight slow responses and stale-port work after reconnect", async () => {
+  const queryDeferred = createDeferred();
+  const windowsDeferred = createDeferred();
+  const port1CreateDeferred = createDeferred();
+  const port2CreateDeferred = createDeferred();
+  const createUrls = [];
+
+  const core = loadCore({
+    api: {
+      tabs: {
+        query() {
+          return queryDeferred.promise;
+        },
+        create(props) {
+          createUrls.push(props.url);
+          if (props.url === "https://slow-port1.test") {
+            return port1CreateDeferred.promise;
+          }
+          return port2CreateDeferred.promise;
+        },
+      },
+      windows: {
+        getAll() {
+          return windowsDeferred.promise;
+        },
+      },
+    },
+  });
+
+  const background = core.createRustabBackground({
+    api: core.api,
+    reconnectDelayMs: 500,
+  });
+  const port1 = core.ports[0];
+
+  port1.onMessage.emit({ id: 10, method: "list_tabs", params: {} });
+  port1.onMessage.emit({ id: 11, method: "list_windows", params: {} });
+  port1.onMessage.emit({
+    id: 12,
+    method: "open_tab",
+    params: { url: "https://slow-port1.test" },
+  });
+  port1.onMessage.emit({
+    id: 13,
+    method: "open_tab",
+    params: { url: "https://queued-port1.test" },
+  });
+
+  assert.deepEqual(createUrls, ["https://slow-port1.test"]);
+
+  port1.onDisconnect.emit();
+  assert.deepEqual(state(background), { connected: false, reconnectPending: true });
+  core.clock.fireNext();
+
+  const port2 = core.ports[1];
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+
+  port2.onMessage.emit({ id: 20, type: "ping" });
+  assert.deepEqual(port2.messages, [
+    { id: 20, result: { pong: true, timestamp: core.clock.now() } },
+  ]);
+
+  queryDeferred.resolve([
+    {
+      id: 1,
+      title: "Stale Tab",
+      url: "https://stale.test",
+      active: true,
+      windowId: 10,
+      index: 0,
+      pinned: false,
+    },
+  ]);
+  windowsDeferred.reject(new Error("stale windows error"));
+  port1CreateDeferred.resolve({
+    id: 2,
+    title: "Slow Port 1 Tab",
+    url: "https://slow-port1.test",
+    active: true,
+    windowId: 10,
+    index: 1,
+    pinned: false,
+  });
+
+  await flush();
+  await flush();
+
+  assert.deepEqual(port1.messages, []);
+  assert.deepEqual(port2.messages, [
+    { id: 20, result: { pong: true, timestamp: core.clock.now() } },
+  ]);
+  assert.deepEqual(createUrls, ["https://slow-port1.test"]);
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+
+  port1.onMessage.emit({
+    id: 99,
+    method: "open_tab",
+    params: { url: "https://dead-port1.test" },
+  });
+  await flush();
+  assert.deepEqual(createUrls, ["https://slow-port1.test"]);
+  assert.equal(port2.messages.length, 1);
+
+  port2.onMessage.emit({
+    id: 21,
+    method: "open_tab",
+    params: { url: "https://fresh-port2.test" },
+  });
+  port2CreateDeferred.resolve({
+    id: 3,
+    title: "Fresh Port 2 Tab",
+    url: "https://fresh-port2.test",
+    active: true,
+    windowId: 10,
+    index: 2,
+    pinned: false,
+  });
+  await flush();
+
+  assert.deepEqual(createUrls, [
+    "https://slow-port1.test",
+    "https://fresh-port2.test",
+  ]);
+  assert.equal(port2.messages.length, 2);
+  assert.deepEqual(port2.messages[1], {
+    id: 21,
+    result: {
+      id: 3,
+      title: "Fresh Port 2 Tab",
+      url: "https://fresh-port2.test",
+      active: true,
+      window_id: 10,
+      index: 2,
+      pinned: false,
+    },
+  });
+});
+
+test("concurrent mutating commands serialize per port without interleaving while reads stay non-blocking", async () => {
+  const spec = {
+    nextTabId: 30,
+    windows: [
+      {
+        id: 10,
+        focused: true,
+        type: "normal",
+        state: "normal",
+        incognito: false,
+        tabs: [
+          { id: 11, title: "a", url: "https://a.test", active: true, windowId: 10, index: 0, pinned: false, unmovable: false },
+          { id: 12, title: "b", url: "https://b.test", active: false, windowId: 10, index: 1, pinned: false, unmovable: false },
+          { id: 13, title: "c", url: "https://c.test", active: false, windowId: 10, index: 2, pinned: false, unmovable: false },
+          { id: 14, title: "d", url: "https://d.test", active: false, windowId: 10, index: 3, pinned: false, unmovable: false },
+        ],
+      },
+      {
+        id: 20,
+        focused: false,
+        type: "normal",
+        state: "normal",
+        incognito: false,
+        tabs: [
+          { id: 21, title: "e", url: "https://e.test", active: true, windowId: 20, index: 0, pinned: false, unmovable: false },
+        ],
+      },
+    ],
+  };
+
+  const world = createBrowserWorld(spec);
+  const oracle = createOracle(spec);
+  const opLog = [];
+  const gates = [];
+
+  async function gated(label, fn) {
+    opLog.push(label);
+    const gate = createDeferred();
+    gates.push(gate);
+    assert.equal(
+      gates.length,
+      1,
+      `mutating browser API overlapped at ${label}: ${JSON.stringify(opLog)}`,
+    );
+    await gate.promise;
+    return fn();
+  }
+
+  const gatedTabsApi = {
+    query: () => world.tabsApi.query(),
+    get: (tabId) => gated(`tabs.get:${tabId}`, () => world.tabsApi.get(tabId)),
+    update: (tabId, props) =>
+      gated(`tabs.update:${tabId}`, () => world.tabsApi.update(tabId, props)),
+    remove: (tabId) =>
+      gated(`remove:${tabId}`, () => world.tabsApi.remove(tabId)),
+    create: (props) =>
+      gated(
+        `create:${props.url}@${props.windowId}:${props.index}`,
+        () => world.tabsApi.create(props),
+      ),
+    move: (tabId, moveInfo) =>
+      gated(
+        `move:${tabId}@${moveInfo.windowId}:${moveInfo.index}`,
+        () => world.tabsApi.move(tabId, moveInfo),
+      ),
+  };
+
+  const gatedWindowsApi = {
+    getAll: (queryInfo) => world.windowsApi.getAll(queryInfo),
+    update: (windowId, props) =>
+      gated(`windows.update:${windowId}`, () => world.windowsApi.update(windowId, props)),
+  };
+
+  const core = loadCore({
+    api: { tabs: gatedTabsApi, windows: gatedWindowsApi },
+  });
+  core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  const req1 = {
+    id: 1,
+    method: "move_tabs",
+    params: { tab_ids: [11, 12], window_id: 20, index: 0 },
+  };
+  const req2 = {
+    id: 2,
+    method: "close_tabs",
+    params: { tab_ids: [13, 14] },
+  };
+  const req3 = {
+    id: 3,
+    method: "activate_tab",
+    params: { tab_id: 12 },
+  };
+  const req4 = {
+    id: 4,
+    method: "open_tab",
+    params: { url: "https://after.test", window_id: 20, index: 1 },
+  };
+
+  port.onMessage.emit(clone(req1));
+  port.onMessage.emit(clone(req2));
+  port.onMessage.emit(clone(req3));
+  port.onMessage.emit(clone(req4));
+
+  assert.deepEqual(opLog, ["move:11@20:0"]);
+
+  port.onMessage.emit({ id: 100, type: "ping" });
+  port.onMessage.emit({ id: 101, method: "list_tabs", params: {} });
+  port.onMessage.emit({ id: 102, method: "list_windows", params: {} });
+  await flush();
+
+  assert.deepEqual(
+    port.messages.map((m) => m.id),
+    [100, 101, 102],
+  );
+  assert.deepEqual(opLog, ["move:11@20:0"]);
+
+  while (gates.length > 0) {
+    const nextGate = gates.shift();
+    nextGate.resolve();
+    await flush();
+  }
+
+  assert.deepEqual(opLog, [
+    "move:11@20:0",
+    "move:12@20:1",
+    "remove:13",
+    "remove:14",
+    "tabs.update:12",
+    "tabs.get:12",
+    "windows.update:20",
+    "create:https://after.test@20:1",
+  ]);
+
+  const expected1 = oracle.handleMessage(req1, core.clock.now());
+  const expected2 = oracle.handleMessage(req2, core.clock.now());
+  const expected3 = oracle.handleMessage(req3, core.clock.now());
+  const expected4 = oracle.handleMessage(req4, core.clock.now());
+
+  const mutationReplies = port.messages.slice(3);
+  assert.deepEqual(
+    mutationReplies.map((m) => m.id),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(mutationReplies, [expected1, expected2, expected3, expected4]);
+  assert.deepEqual(world.snapshot(), oracle.snapshot());
+
+  const req5 = {
+    id: 5,
+    method: "move_tabs",
+    params: { tab_ids: [21, 11], window_id: 10, index: 0 },
+  };
+  const req6 = {
+    id: 6,
+    method: "activate_tab",
+    params: { tab_id: 9999 },
+  };
+  const req7 = {
+    id: 7,
+    method: "move_tabs",
+    params: { tab_ids: [12, 30], window_id: 10, index: 0 },
+  };
+
+  port.onMessage.emit(clone(req5));
+  port.onMessage.emit(clone(req6));
+  port.onMessage.emit(clone(req7));
+
+  while (gates.length > 0) {
+    const nextGate = gates.shift();
+    nextGate.resolve();
+    await flush();
+  }
+
+  const expected5 = oracle.handleMessage(req5, core.clock.now());
+  const expected6 = oracle.handleMessage(req6, core.clock.now());
+  const expected7 = oracle.handleMessage(req7, core.clock.now());
+
+  const secondBatchReplies = port.messages.slice(7);
+  assert.deepEqual(
+    secondBatchReplies.map((m) => m.id),
+    [5, 6, 7],
+  );
+  assert.deepEqual(secondBatchReplies, [expected5, expected6, expected7]);
+  assert.deepEqual(world.snapshot(), oracle.snapshot());
+  assert.deepEqual(
+    world.snapshot()[0].tabs.map((tab) => tab.id),
+    [12, 30, 21, 11],
+  );
+});
+
+test("non-object and malformed messages do not crash handleMessage", async () => {
+  const core = loadCore();
+  const background = core.createRustabBackground({ api: core.api });
+  const port = core.ports[0];
+
+  for (const invalid of [null, undefined, 42, "ping", true, false, [], ["list_tabs"]]) {
+    assert.doesNotThrow(() => port.onMessage.emit(invalid));
+  }
+
+  await flush();
+  assert.deepEqual(port.messages, []);
+  assert.deepEqual(state(background), { connected: true, reconnectPending: false });
+
+  port.onMessage.emit({ id: 1, method: "open_tab", params: null });
+  port.onMessage.emit({ id: 2, method: "move_tabs", params: "bad" });
+  port.onMessage.emit({ id: 3, method: "close_tabs", params: 123 });
+  port.onMessage.emit({ id: 4, method: "activate_tab", params: [] });
+  port.onMessage.emit({ id: 5, method: 123, params: {} });
+  port.onMessage.emit({ id: 6, type: "ping" });
+  port.onMessage.emit({ id: 7, method: "list_tabs", params: {} });
+
+  await flush();
+
+  const byId = new Map(port.messages.map((entry) => [entry.id, entry]));
+  assert.deepEqual(byId.get(1), { id: 1, error: "url must be a non-empty string" });
+  assert.deepEqual(byId.get(2), { id: 2, error: "tab_ids must be a non-empty array" });
+  assert.deepEqual(byId.get(3), { id: 3, error: "tab_ids must be a non-empty array" });
+  assert.deepEqual(byId.get(4), { id: 4, error: "tab_id must be a number" });
+  assert.deepEqual(byId.get(5), { id: 5, error: "unknown method: 123" });
+  assert.deepEqual(byId.get(6), {
+    id: 6,
+    result: { pong: true, timestamp: core.clock.now() },
+  });
+  assert.deepEqual(byId.get(7), { id: 7, result: [] });
   assert.deepEqual(state(background), { connected: true, reconnectPending: false });
 });
 

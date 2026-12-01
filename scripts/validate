@@ -62,6 +62,29 @@ prod_roots = [
     root / "crates/rustab-cli/src",
 ]
 sim_root = root / "crates/rustab-sim"
+js_files = [
+    root / "extensions/shared/background_core.js",
+    root / "extensions/chrome/background.js",
+    root / "extensions/firefox/background.js",
+    root / "extensions/orion/background.js",
+    root / "extensions/shared/background_core.test.js",
+]
+js_regex_prefix_keywords = {
+    "return",
+    "throw",
+    "case",
+    "in",
+    "instanceof",
+    "typeof",
+    "void",
+    "delete",
+    "new",
+    "of",
+    "await",
+    "yield",
+    "else",
+    "do",
+}
 
 
 def scan_rust_file(path: pathlib.Path, check_prod_bans: bool) -> None:
@@ -204,6 +227,178 @@ def scan_rust_file(path: pathlib.Path, check_prod_bans: bool) -> None:
                 violations.append(f"{path}:{line_no}: {message}")
 
 
+def scan_js_file(path: pathlib.Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    n = len(text)
+    i = 0
+    line = 1
+    prev_allows_regex = True
+    template_braces: list[int] = []
+
+    def scan_template_tail(idx: int, cur_line: int) -> tuple[int, int, bool]:
+        while idx < n:
+            tc = text[idx]
+            if tc == "\\":
+                if idx + 1 < n and text[idx + 1] == "\n":
+                    cur_line += 1
+                idx += 2
+                continue
+            if tc == "\n":
+                cur_line += 1
+                idx += 1
+                continue
+            if tc == "`":
+                return idx + 1, cur_line, False
+            if tc == "$" and idx + 1 < n and text[idx + 1] == "{":
+                template_braces.append(0)
+                return idx + 2, cur_line, True
+            idx += 1
+        return idx, cur_line, False
+
+    while i < n:
+        ch = text[i]
+
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+
+        if ch.isspace():
+            i += 1
+            continue
+
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        line += 1
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    line += 1
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            prev_allows_regex = False
+            continue
+
+        if ch == "`":
+            i, line, entered_expr = scan_template_tail(i + 1, line)
+            prev_allows_regex = entered_expr
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            start_line = line
+            end = text.find("\n", i)
+            if end == -1:
+                end = n
+            violations.append(f"{path}:{start_line}: disallowed line comment")
+            i = end
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start_line = line
+            violations.append(f"{path}:{start_line}: disallowed block comment")
+            i += 2
+            while i < n:
+                if text[i] == "\n":
+                    line += 1
+                    i += 1
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                else:
+                    i += 1
+            continue
+
+        if ch == "/":
+            if prev_allows_regex:
+                i += 1
+                in_class = False
+                while i < n:
+                    if text[i] == "\\":
+                        if i + 1 < n and text[i + 1] == "\n":
+                            line += 1
+                        i += 2
+                        continue
+                    if text[i] == "\n":
+                        line += 1
+                        i += 1
+                        break
+                    if text[i] == "[":
+                        in_class = True
+                        i += 1
+                        continue
+                    if text[i] == "]" and in_class:
+                        in_class = False
+                        i += 1
+                        continue
+                    if text[i] == "/" and not in_class:
+                        i += 1
+                        while i < n and text[i].isalpha():
+                            i += 1
+                        break
+                    i += 1
+                prev_allows_regex = False
+                continue
+            if i + 1 < n and text[i + 1] == "=":
+                i += 2
+            else:
+                i += 1
+            prev_allows_regex = True
+            continue
+
+        if ch == "{":
+            if template_braces:
+                template_braces[-1] += 1
+            prev_allows_regex = True
+            i += 1
+            continue
+
+        if ch == "}":
+            if template_braces:
+                if template_braces[-1] == 0:
+                    template_braces.pop()
+                    i, line, entered_expr = scan_template_tail(i + 1, line)
+                    prev_allows_regex = entered_expr
+                    continue
+                template_braces[-1] -= 1
+            prev_allows_regex = True
+            i += 1
+            continue
+
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
+                i += 1
+            prev_allows_regex = text[start:i] in js_regex_prefix_keywords
+            continue
+
+        if ch.isdigit():
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in (".", "_")):
+                if text[i] in ("e", "E") and i + 1 < n and text[i + 1] in ("+", "-"):
+                    i += 2
+                    continue
+                i += 1
+            prev_allows_regex = False
+            continue
+
+        if ch in ("+", "-") and i + 1 < n and text[i + 1] == ch:
+            i += 2
+            continue
+
+        if ch in (")", "]", "."):
+            prev_allows_regex = False
+        else:
+            prev_allows_regex = True
+        i += 1
+
+
 for prod_root in prod_roots:
     for rs_file in sorted(prod_root.rglob("*.rs")):
         scan_rust_file(rs_file, check_prod_bans=True)
@@ -211,6 +406,9 @@ for prod_root in prod_roots:
 if sim_root.exists():
     for rs_file in sorted(sim_root.rglob("*.rs")):
         scan_rust_file(rs_file, check_prod_bans=False)
+
+for js_file in js_files:
+    scan_js_file(js_file)
 
 if violations:
     for violation in violations:
