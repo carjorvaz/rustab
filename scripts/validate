@@ -62,10 +62,9 @@ prod_roots = [
     root / "crates/rustab-cli/src",
 ]
 sim_root = root / "crates/rustab-sim"
-cli_help_file = root / "crates/rustab-cli/src/cli.rs"
 
 
-def scan_rust_file(path: pathlib.Path, allow_clap_doc: bool, check_prod_bans: bool) -> None:
+def scan_rust_file(path: pathlib.Path, check_prod_bans: bool) -> None:
     text = path.read_text(encoding="utf-8")
     n = len(text)
     i = 0
@@ -162,14 +161,7 @@ def scan_rust_file(path: pathlib.Path, allow_clap_doc: bool, check_prod_bans: bo
             end = text.find("\n", i)
             if end == -1:
                 end = n
-            comment = text[i:end]
-            is_allowed_clap_doc = (
-                allow_clap_doc
-                and comment.startswith("///")
-                and not comment.startswith("////")
-            )
-            if not is_allowed_clap_doc:
-                violations.append(f"{path}:{start_line}: disallowed line comment")
+            violations.append(f"{path}:{start_line}: disallowed line comment")
             i = end
             continue
 
@@ -214,15 +206,11 @@ def scan_rust_file(path: pathlib.Path, allow_clap_doc: bool, check_prod_bans: bo
 
 for prod_root in prod_roots:
     for rs_file in sorted(prod_root.rglob("*.rs")):
-        scan_rust_file(
-            rs_file,
-            allow_clap_doc=(rs_file == cli_help_file),
-            check_prod_bans=True,
-        )
+        scan_rust_file(rs_file, check_prod_bans=True)
 
 if sim_root.exists():
     for rs_file in sorted(sim_root.rglob("*.rs")):
-        scan_rust_file(rs_file, allow_clap_doc=False, check_prod_bans=False)
+        scan_rust_file(rs_file, check_prod_bans=False)
 
 if violations:
     for violation in violations:

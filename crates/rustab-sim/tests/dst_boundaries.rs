@@ -1,8 +1,7 @@
-use clap::Parser;
 use rustab_cli::{
     cmd_doctor_with, cmd_install_in, collect_tab_ids_from_reader, discover_sockets_in,
-    manifest_target_dirs, validate_chrome_extension_id, validate_manifest, Cli, CliError, Command,
-    DoctorEnv, MoveIndex, OutputFormat, SyncedCommand, SyncedSource,
+    manifest_target_dirs, validate_chrome_extension_id, validate_manifest, Cli, CliError,
+    CliParseErrorKind, Command, DoctorEnv, MoveIndex, OutputFormat, SyncedCommand, SyncedSource,
 };
 use rustab_mediator::detect_browser_from_launch_context;
 use rustab_protocol::{
@@ -482,7 +481,106 @@ fn launch_context_detection_macos_full_path_basename_immunity() {
 }
 
 #[test]
-fn clap_cli_parsing_contracts() {
+fn cli_parsing_contracts() {
+    let top_help = Cli::try_parse_from(["rustab", "--help"]).expect_err("top --help");
+    assert_eq!(top_help.kind(), CliParseErrorKind::DisplayHelp);
+    assert!(top_help.is_help_or_version());
+    assert_eq!(top_help.exit_code(), ExitCode::SUCCESS);
+    assert!(top_help.message().contains("Usage: rustab <COMMAND>"));
+
+    let short_help = Cli::try_parse_from(["rustab", "-h"]).expect_err("top -h");
+    assert_eq!(short_help.kind(), CliParseErrorKind::DisplayHelp);
+    assert_eq!(short_help.exit_code(), ExitCode::SUCCESS);
+
+    let version = Cli::try_parse_from(["rustab", "--version"]).expect_err("top --version");
+    assert_eq!(version.kind(), CliParseErrorKind::DisplayVersion);
+    assert!(version.is_help_or_version());
+    assert_eq!(version.exit_code(), ExitCode::SUCCESS);
+    assert_eq!(
+        version.message(),
+        format!("rustab {}\n", env!("CARGO_PKG_VERSION"))
+    );
+
+    let short_version = Cli::try_parse_from(["rustab", "-V"]).expect_err("top -V");
+    assert_eq!(short_version.kind(), CliParseErrorKind::DisplayVersion);
+    assert_eq!(short_version.exit_code(), ExitCode::SUCCESS);
+
+    for help_args in [
+        &["rustab", "help"][..],
+        &["rustab", "help", "list"][..],
+        &["rustab", "help", "synced", "list"][..],
+        &["rustab", "list", "--help"][..],
+        &["rustab", "list", "-h"][..],
+        &["rustab", "windows", "--help"][..],
+        &["rustab", "close", "--help"][..],
+        &["rustab", "move", "--help"][..],
+        &["rustab", "activate", "--help"][..],
+        &["rustab", "open", "--help"][..],
+        &["rustab", "clients", "--help"][..],
+        &["rustab", "doctor", "--help"][..],
+        &["rustab", "install", "--help"][..],
+        &["rustab", "synced", "--help"][..],
+        &["rustab", "synced", "help", "list"][..],
+        &["rustab", "synced", "list", "--help"][..],
+    ] {
+        let err = Cli::try_parse_from(help_args.iter().copied())
+            .expect_err(&format!("expected help for {help_args:?}"));
+        assert_eq!(
+            err.kind(),
+            CliParseErrorKind::DisplayHelp,
+            "args={help_args:?}"
+        );
+        assert_eq!(err.exit_code(), ExitCode::SUCCESS, "args={help_args:?}");
+    }
+
+    let list_default = Cli::try_parse_from(["rustab", "list"]).expect("list default");
+    assert_eq!(
+        list_default.command,
+        Command::List {
+            format: OutputFormat::Tsv,
+            browser: None,
+        }
+    );
+
+    let list_short =
+        Cli::try_parse_from(["rustab", "list", "-b=brave", "-f", "json"]).expect("list short");
+    assert_eq!(
+        list_short.command,
+        Command::List {
+            format: OutputFormat::Json,
+            browser: Some("brave".to_string()),
+        }
+    );
+
+    let list_long_eq = Cli::try_parse_from(["rustab", "list", "--browser=chrome", "--format=tsv"])
+        .expect("list --flag=value");
+    assert_eq!(
+        list_long_eq.command,
+        Command::List {
+            format: OutputFormat::Tsv,
+            browser: Some("chrome".to_string()),
+        }
+    );
+
+    let windows_cmd =
+        Cli::try_parse_from(["rustab", "windows", "-f=json", "-b", "firefox"]).expect("windows");
+    assert_eq!(
+        windows_cmd.command,
+        Command::Windows {
+            format: OutputFormat::Json,
+            browser: Some("firefox".to_string()),
+        }
+    );
+
+    let close_eoo =
+        Cli::try_parse_from(["rustab", "close", "--", "-h", "c.1.2"]).expect("close --");
+    assert_eq!(
+        close_eoo.command,
+        Command::Close {
+            tab_ids: vec!["-h".to_string(), "c.1.2".to_string()],
+        }
+    );
+
     let parsed = Cli::try_parse_from([
         "rustab",
         "move",
@@ -494,44 +592,129 @@ fn clap_cli_parsing_contracts() {
         "c.42.100",
     ])
     .expect("valid move command");
-    match parsed.command {
+    assert_eq!(
+        parsed.command,
         Command::Move {
-            to_window,
-            to_tab,
-            index,
-            verify,
-            tab_ids,
-        } => {
-            assert_eq!(to_window.as_deref(), Some("c.42.w.1"));
-            assert_eq!(to_tab, None);
-            assert_eq!(index, MoveIndex::Append);
-            assert!(verify);
-            assert_eq!(tab_ids, vec!["c.42.100"]);
+            to_window: Some("c.42.w.1".to_string()),
+            to_tab: None,
+            index: MoveIndex::Append,
+            verify: true,
+            tab_ids: vec!["c.42.100".to_string()],
         }
-        other => panic!("unexpected command {other:?}"),
-    }
+    );
 
     let parsed_at = Cli::try_parse_from([
-        "rustab", "move", "--to-tab", "b.10.2", "--index", "3", "b.10.1",
-    ])
-    .expect("valid move --to-tab");
-    match parsed_at.command {
-        Command::Move { index, .. } => assert_eq!(index, MoveIndex::At(3)),
-        other => panic!("unexpected command {other:?}"),
-    }
-
-    assert!(Cli::try_parse_from(["rustab", "move", "c.42.100"]).is_err());
-    assert!(Cli::try_parse_from([
         "rustab",
         "move",
-        "--to-window",
-        "1",
-        "--to-tab",
-        "c.1.2",
-        "c.1.3"
+        "b.10.1",
+        "--to-tab=b.10.2",
+        "--index=3",
+        "--",
+        "-x",
     ])
-    .is_err());
-    assert!(Cli::try_parse_from(["rustab", "move", "--to-window", "1", "--index", "-2"]).is_err());
+    .expect("valid move --to-tab with interleaved args and --");
+    assert_eq!(
+        parsed_at.command,
+        Command::Move {
+            to_window: None,
+            to_tab: Some("b.10.2".to_string()),
+            index: MoveIndex::At(3),
+            verify: false,
+            tab_ids: vec!["b.10.1".to_string(), "-x".to_string()],
+        }
+    );
+
+    let activate_cmd = Cli::try_parse_from(["rustab", "activate", "c.42.7"]).expect("activate");
+    assert_eq!(
+        activate_cmd.command,
+        Command::Activate {
+            tab_id: "c.42.7".to_string(),
+        }
+    );
+
+    let activate_eoo =
+        Cli::try_parse_from(["rustab", "activate", "--", "--help"]).expect("activate --");
+    assert_eq!(
+        activate_eoo.command,
+        Command::Activate {
+            tab_id: "--help".to_string(),
+        }
+    );
+
+    let open_cmd = Cli::try_parse_from([
+        "rustab",
+        "open",
+        "-b",
+        "brave",
+        "--window=b.1.w.2",
+        "--index",
+        "4",
+        "https://example.test",
+    ])
+    .expect("open");
+    assert_eq!(
+        open_cmd.command,
+        Command::Open {
+            url: "https://example.test".to_string(),
+            browser: Some("brave".to_string()),
+            window: Some("b.1.w.2".to_string()),
+            index: Some(4),
+        }
+    );
+
+    let open_interleaved = Cli::try_parse_from([
+        "rustab",
+        "open",
+        "https://example.test/2",
+        "-b=firefox",
+        "--index=0",
+    ])
+    .expect("open interleaved");
+    assert_eq!(
+        open_interleaved.command,
+        Command::Open {
+            url: "https://example.test/2".to_string(),
+            browser: Some("firefox".to_string()),
+            window: None,
+            index: Some(0),
+        }
+    );
+
+    let clients_cmd = Cli::try_parse_from(["rustab", "clients"]).expect("clients");
+    assert_eq!(clients_cmd.command, Command::Clients);
+
+    let doctor_cmd = Cli::try_parse_from([
+        "rustab",
+        "doctor",
+        "-b",
+        "orion",
+        "--chrome-extension-id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ])
+    .expect("doctor");
+    assert_eq!(
+        doctor_cmd.command,
+        Command::Doctor {
+            browser: Some("orion".to_string()),
+            chrome_extension_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+        }
+    );
+
+    let install_cmd = Cli::try_parse_from([
+        "rustab",
+        "install",
+        "--mediator-path",
+        "/tmp/rustab-mediator",
+        "--chrome-extension-id",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ])
+    .expect("install");
+    assert_eq!(
+        install_cmd.command,
+        Command::Install {
+            mediator_path: Some(std::path::PathBuf::from("/tmp/rustab-mediator")),
+            chrome_extension_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        }
+    );
 
     let synced = Cli::try_parse_from([
         "rustab",
@@ -544,20 +727,57 @@ fn clap_cli_parsing_contracts() {
         "orion",
     ])
     .expect("valid synced list");
-    match synced.command {
+    assert_eq!(
+        synced.command,
         Command::Synced {
-            command:
-                SyncedCommand::List {
-                    format,
-                    browser,
-                    archived,
-                },
-        } => {
-            assert_eq!(format, OutputFormat::Json);
-            assert_eq!(browser.as_deref(), Some("orion"));
-            assert!(archived);
+            command: SyncedCommand::List {
+                format: OutputFormat::Json,
+                browser: Some("orion".to_string()),
+                archived: true,
+            },
         }
-        other => panic!("unexpected command {other:?}"),
+    );
+
+    for invalid_args in [
+        &["rustab"][..],
+        &["rustab", "unknown"][..],
+        &["rustab", "--unknown"][..],
+        &["rustab", "list", "--format", "yaml"][..],
+        &["rustab", "list", "-b"][..],
+        &["rustab", "list", "-b", "chrome", "-b", "brave"][..],
+        &["rustab", "list", "extra"][..],
+        &["rustab", "move", "c.42.100"][..],
+        &[
+            "rustab",
+            "move",
+            "--to-window",
+            "1",
+            "--to-tab",
+            "c.1.2",
+            "c.1.3",
+        ][..],
+        &["rustab", "move", "--to-window", "1", "--index", "-2"][..],
+        &["rustab", "move", "--to-window", "--verify", "c.1.2"][..],
+        &["rustab", "move", "--to-window", "1", "--verify=true"][..],
+        &["rustab", "activate"][..],
+        &["rustab", "activate", "c.1.2", "c.1.3"][..],
+        &["rustab", "open"][..],
+        &["rustab", "open", "https://a.test", "--index", "-1"][..],
+        &["rustab", "clients", "extra"][..],
+        &["rustab", "doctor", "--unknown"][..],
+        &["rustab", "install", "--mediator-path"][..],
+        &["rustab", "synced"][..],
+        &["rustab", "synced", "bogus"][..],
+        &["rustab", "synced", "list", "--archived=true"][..],
+    ] {
+        let err = Cli::try_parse_from(invalid_args.iter().copied())
+            .expect_err(&format!("expected usage error for {invalid_args:?}"));
+        assert_eq!(
+            err.kind(),
+            CliParseErrorKind::UsageError,
+            "args={invalid_args:?}"
+        );
+        assert_eq!(err.exit_code(), ExitCode::from(2), "args={invalid_args:?}");
     }
 }
 
@@ -862,10 +1082,130 @@ fn doctor_macos_orion_mv2_vs_mv3_extension_checks() {
 }
 
 #[cfg(target_os = "macos")]
+fn encode_test_bplist00(value: &rustab_cli::PlistValue) -> Vec<u8> {
+    use rustab_cli::PlistValue;
+
+    enum Flat {
+        Bool(bool),
+        Str(String),
+        Array(Vec<usize>),
+        Dict(Vec<(usize, usize)>),
+    }
+
+    fn flatten(val: &PlistValue, objs: &mut Vec<Flat>) -> usize {
+        match val {
+            PlistValue::Boolean(b) => {
+                let idx = objs.len();
+                objs.push(Flat::Bool(*b));
+                idx
+            }
+            PlistValue::String(s) => {
+                let idx = objs.len();
+                objs.push(Flat::Str(s.clone()));
+                idx
+            }
+            PlistValue::Array(items) => {
+                let slot = objs.len();
+                objs.push(Flat::Array(Vec::new()));
+                let refs = items.iter().map(|item| flatten(item, objs)).collect();
+                objs[slot] = Flat::Array(refs);
+                slot
+            }
+            PlistValue::Dictionary(map) => {
+                let slot = objs.len();
+                objs.push(Flat::Dict(Vec::new()));
+                let mut pairs = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    let k_idx = objs.len();
+                    objs.push(Flat::Str(k.clone()));
+                    let v_idx = flatten(v, objs);
+                    pairs.push((k_idx, v_idx));
+                }
+                objs[slot] = Flat::Dict(pairs);
+                slot
+            }
+            other => panic!("unsupported test plist variant: {other:?}"),
+        }
+    }
+
+    fn write_len(out: &mut Vec<u8>, tag: u8, count: usize) {
+        if count < 15 {
+            out.push((tag << 4) | (count as u8));
+        } else if count <= u8::MAX as usize {
+            out.push((tag << 4) | 0x0F);
+            out.push(0x10);
+            out.push(count as u8);
+        } else {
+            out.push((tag << 4) | 0x0F);
+            out.push(0x11);
+            out.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+    }
+
+    let mut objs = Vec::new();
+    let top = flatten(value, &mut objs);
+    assert!(objs.len() <= u8::MAX as usize);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"bplist00");
+    let mut offsets = Vec::with_capacity(objs.len());
+
+    for obj in &objs {
+        offsets.push(out.len());
+        match obj {
+            Flat::Bool(false) => out.push(0x08),
+            Flat::Bool(true) => out.push(0x09),
+            Flat::Str(s) => {
+                assert!(s.is_ascii());
+                write_len(&mut out, 0x5, s.len());
+                out.extend_from_slice(s.as_bytes());
+            }
+            Flat::Array(refs) => {
+                write_len(&mut out, 0xA, refs.len());
+                for &r in refs {
+                    out.push(r as u8);
+                }
+            }
+            Flat::Dict(pairs) => {
+                write_len(&mut out, 0xD, pairs.len());
+                for &(k, _) in pairs {
+                    out.push(k as u8);
+                }
+                for &(_, v) in pairs {
+                    out.push(v as u8);
+                }
+            }
+        }
+    }
+
+    let offset_table_offset = out.len();
+    let offset_size: u8 = if offset_table_offset <= u8::MAX as usize {
+        1
+    } else {
+        2
+    };
+    for off in offsets {
+        if offset_size == 1 {
+            out.push(off as u8);
+        } else {
+            out.extend_from_slice(&(off as u16).to_be_bytes());
+        }
+    }
+
+    out.extend_from_slice(&[0u8; 6]);
+    out.push(offset_size);
+    out.push(1);
+    out.extend_from_slice(&(objs.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(top as u64).to_be_bytes());
+    out.extend_from_slice(&(offset_table_offset as u64).to_be_bytes());
+    out
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
-    use plist::{Dictionary, Value as PlistValue};
-    use rustab_cli::{cmd_synced_list_from_home, list_synced_tabs_from_home};
+    use rustab_cli::{cmd_synced_list_from_home, list_synced_tabs_from_home, PlistValue};
+    use std::collections::BTreeMap;
     use std::time::{Duration, SystemTime};
 
     let tmp = TempDir::new("orion-synced");
@@ -888,21 +1228,23 @@ fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
         ]
     })
     .to_string();
-    let mut win_dict = Dictionary::new();
+    let mut win_dict = BTreeMap::new();
     win_dict.insert("window".to_string(), PlistValue::String(inner_json));
     win_dict.insert(
         "windowName".to_string(),
         PlistValue::String("window".to_string()),
     );
-    let mut session_dict = Dictionary::new();
+    let mut session_dict = BTreeMap::new();
     session_dict.insert("window".to_string(), PlistValue::Dictionary(win_dict));
-    let mut root_dict = Dictionary::new();
+    let mut root_dict = BTreeMap::new();
     root_dict.insert("sessA".to_string(), PlistValue::Dictionary(session_dict));
 
     let session_path = defaults.join("browser_session_state.plist");
-    PlistValue::Dictionary(root_dict)
-        .to_file_binary(&session_path)
-        .unwrap();
+    std::fs::write(
+        &session_path,
+        encode_test_bplist00(&PlistValue::Dictionary(root_dict)),
+    )
+    .unwrap();
 
     let current_tabs = list_synced_tabs_from_home(home, Some("orion"), SyncedSource::Current)
         .expect("parses current session state plist");
@@ -922,7 +1264,7 @@ fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
     std::fs::create_dir_all(&bk_empty).unwrap();
     std::fs::create_dir_all(&bk_corrupt).unwrap();
 
-    let mut win_info = Dictionary::new();
+    let mut win_info = BTreeMap::new();
     win_info.insert(
         "name".to_string(),
         PlistValue::String("Work Window".to_string()),
@@ -932,7 +1274,7 @@ fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
         PlistValue::String("nw-1".to_string()),
     );
 
-    let mut tab_a = Dictionary::new();
+    let mut tab_a = BTreeMap::new();
     tab_a.insert(
         "iCloudTabIdentifier".to_string(),
         PlistValue::String("tab-b".to_string()),
@@ -955,7 +1297,7 @@ fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
     );
     tab_a.insert("isPinned".to_string(), PlistValue::Boolean(true));
 
-    let mut tab_b = Dictionary::new();
+    let mut tab_b = BTreeMap::new();
     tab_b.insert(
         "iCloudTabIdentifier".to_string(),
         PlistValue::String("tab-a".to_string()),
@@ -973,7 +1315,7 @@ fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
         PlistValue::String("2026-01-02T00:00:00Z".to_string()),
     );
 
-    let mut win_entry = Dictionary::new();
+    let mut win_entry = BTreeMap::new();
     win_entry.insert("windowInfo".to_string(), PlistValue::Dictionary(win_info));
     win_entry.insert(
         "tabsInfo".to_string(),
@@ -987,12 +1329,16 @@ fn macos_orion_synced_plist_and_corrupt_newest_archive_fallback() {
     let empty_path = bk_empty.join(".local_named_windows.plist");
     let corrupt_path = bk_corrupt.join(".local_named_windows.plist");
 
-    PlistValue::Array(vec![PlistValue::Dictionary(win_entry)])
-        .to_file_binary(&good_path)
-        .unwrap();
-    PlistValue::Array(Vec::new())
-        .to_file_binary(&empty_path)
-        .unwrap();
+    std::fs::write(
+        &good_path,
+        encode_test_bplist00(&PlistValue::Array(vec![PlistValue::Dictionary(win_entry)])),
+    )
+    .unwrap();
+    std::fs::write(
+        &empty_path,
+        encode_test_bplist00(&PlistValue::Array(Vec::new())),
+    )
+    .unwrap();
     std::fs::write(&corrupt_path, b"corrupt-not-a-plist-payload").unwrap();
 
     let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);

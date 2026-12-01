@@ -5,10 +5,11 @@ pub mod input;
 pub mod install;
 pub mod listing;
 pub mod output;
+pub mod plist_codec;
 pub mod synced;
 pub mod synced_command;
 
-pub use crate::cli::{Cli, Command, OutputFormat, SyncedCommand};
+pub use crate::cli::{Cli, CliParseError, CliParseErrorKind, Command, OutputFormat, SyncedCommand};
 pub use crate::client::{
     decode_rpc_response, discover_sockets, discover_sockets_in, resolve_socket, send_rpc,
     socket_for_raw_window_id, BoxFuture, BrowserSocket, RpcTransport, UnixRpcTransport,
@@ -34,8 +35,13 @@ pub use crate::listing::{
     InventorySnapshot, TabListing, TabListingJson, VerifyOutcome, WindowListing, WindowListingJson,
 };
 pub use crate::output::{write_json, write_tsv_row};
+pub use crate::plist_codec::{
+    parse_plist, PlistDate, PlistError, PlistValue, APPLE_EPOCH_UNIX_SECS, MAX_NESTING_DEPTH,
+    MAX_OBJECT_COUNT, MAX_PLIST_BYTES,
+};
 pub use crate::synced::{
-    list_synced_tabs, list_synced_tabs_from_home, SyncedSource, SyncedTab, MAX_SYNCED_FILE_BYTES,
+    list_synced_tabs, list_synced_tabs_from_home, parse_orion_current_session_state,
+    parse_orion_synced_snapshot, SyncedSource, SyncedTab, MAX_SYNCED_FILE_BYTES,
 };
 pub use crate::synced_command::{
     cmd_synced_list, cmd_synced_list_from_home, sort_synced_tabs, write_synced_tabs, SyncedTabJson,

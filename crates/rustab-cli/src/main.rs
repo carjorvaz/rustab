@@ -1,4 +1,3 @@
-use clap::Parser;
 use rustab_cli::{
     cmd_activate, cmd_clients, cmd_close, cmd_doctor, cmd_install, cmd_list, cmd_move, cmd_open,
     cmd_synced_list, cmd_windows, collect_tab_ids, discover_sockets, parse_browser_filter,
@@ -12,9 +11,20 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     reset_sigpipe();
 
-    let cli = Cli::parse();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
+
+    let cli = match Cli::parse_env() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if error.is_help_or_version() {
+                let _ = write!(stdout, "{error}");
+            } else {
+                let _ = write!(stderr, "{error}");
+            }
+            return error.exit_code();
+        }
+    };
 
     let result = match cli.command {
         Command::Clients => run_clients(&mut stdout),

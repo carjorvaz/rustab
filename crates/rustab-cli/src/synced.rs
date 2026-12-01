@@ -1,13 +1,12 @@
+use crate::plist_codec::{parse_plist, PlistValue};
 use crate::CliError;
-#[cfg(target_os = "macos")]
-use plist::{Dictionary, Value};
 use rustab_protocol::BrowserKind;
 use serde::Serialize;
-#[cfg(target_os = "macos")]
 use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(target_os = "macos")]
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -158,12 +157,11 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, Cli
     Ok(Some(bytes))
 }
 
-#[cfg(target_os = "macos")]
-fn parse_orion_current_session_state(
+pub fn parse_orion_current_session_state(
     path: &Path,
     bytes: &[u8],
 ) -> Result<Vec<SyncedTab>, CliError> {
-    let value = Value::from_reader(Cursor::new(bytes)).map_err(|error| CliError::SyncedParse {
+    let value = parse_plist(bytes).map_err(|error| CliError::SyncedParse {
         path: path.to_path_buf(),
         reason: format!("failed to read Orion current synced tabs: {error}"),
     })?;
@@ -320,13 +318,12 @@ fn latest_non_empty_orion_snapshot(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn parse_orion_synced_snapshot(
+pub fn parse_orion_synced_snapshot(
     path: &Path,
     bytes: &[u8],
     source: SyncedSource,
 ) -> Result<Vec<SyncedTab>, CliError> {
-    let value = Value::from_reader(Cursor::new(bytes)).map_err(|error| CliError::SyncedParse {
+    let value = parse_plist(bytes).map_err(|error| CliError::SyncedParse {
         path: path.to_path_buf(),
         reason: format!("failed to read Orion synced tabs: {error}"),
     })?;
@@ -384,35 +381,29 @@ fn parse_orion_synced_snapshot(
     Ok(tabs)
 }
 
-#[cfg(target_os = "macos")]
-fn dict_at<'a>(dict: &'a Dictionary, key: &str) -> Option<&'a Dictionary> {
+fn dict_at<'a>(
+    dict: &'a BTreeMap<String, PlistValue>,
+    key: &str,
+) -> Option<&'a BTreeMap<String, PlistValue>> {
     dict.get(key)?.as_dictionary()
 }
 
-#[cfg(target_os = "macos")]
-fn array_at<'a>(dict: &'a Dictionary, key: &str) -> Option<&'a [Value]> {
-    Some(dict.get(key)?.as_array()?.as_slice())
+fn array_at<'a>(dict: &'a BTreeMap<String, PlistValue>, key: &str) -> Option<&'a [PlistValue]> {
+    dict.get(key)?.as_array()
 }
 
-#[cfg(target_os = "macos")]
-fn bool_at(dict: &Dictionary, key: &str) -> Option<bool> {
+fn bool_at(dict: &BTreeMap<String, PlistValue>, key: &str) -> Option<bool> {
     dict.get(key)?.as_boolean()
 }
 
-#[cfg(target_os = "macos")]
-fn string_at(dict: &Dictionary, key: &str) -> Option<String> {
-    match dict.get(key)? {
-        Value::String(value) => Some(value.clone()),
-        _ => None,
-    }
+fn string_at(dict: &BTreeMap<String, PlistValue>, key: &str) -> Option<String> {
+    dict.get(key)?.as_string().map(str::to_string)
 }
 
-#[cfg(target_os = "macos")]
 fn json_string_at(value: &JsonValue, key: &str) -> Option<String> {
     json_string(value.get(key)?)
 }
 
-#[cfg(target_os = "macos")]
 fn json_string(value: &JsonValue) -> Option<String> {
     match value {
         JsonValue::String(string) => Some(string.clone()),
@@ -420,7 +411,6 @@ fn json_string(value: &JsonValue) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn json_scalar_string(value: &JsonValue) -> String {
     match value {
         JsonValue::String(string) => string.clone(),
@@ -431,7 +421,6 @@ fn json_scalar_string(value: &JsonValue) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn non_null_string(value: Option<String>) -> Option<String> {
     match value.as_deref() {
         Some("") | Some("$null") => None,
@@ -439,8 +428,10 @@ fn non_null_string(value: Option<String>) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn preferred_window_name(window_dict: &Dictionary, inner_window: &JsonValue) -> Option<String> {
+fn preferred_window_name(
+    window_dict: &BTreeMap<String, PlistValue>,
+    inner_window: &JsonValue,
+) -> Option<String> {
     let outer_name = non_null_string(string_at(window_dict, "windowName"));
     if let Some(name) = outer_name {
         if name != "window" {
@@ -451,11 +442,10 @@ fn preferred_window_name(window_dict: &Dictionary, inner_window: &JsonValue) -> 
     non_null_string(json_string_at(inner_window, "title"))
 }
 
-#[cfg(target_os = "macos")]
-fn date_string_at(dict: &Dictionary, key: &str) -> Option<String> {
+fn date_string_at(dict: &BTreeMap<String, PlistValue>, key: &str) -> Option<String> {
     match dict.get(key)? {
-        Value::Date(value) => Some(value.to_xml_format()),
-        Value::String(value) => Some(value.clone()),
+        PlistValue::Date(value) => Some(value.to_xml_format()),
+        PlistValue::String(value) => Some(value.clone()),
         _ => None,
     }
 }
