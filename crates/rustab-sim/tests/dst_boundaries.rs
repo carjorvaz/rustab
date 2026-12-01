@@ -1,7 +1,9 @@
+#[cfg(target_os = "macos")]
+use rustab_cli::{cmd_doctor_with, DoctorEnv};
 use rustab_cli::{
-    cmd_doctor_with, cmd_install_in, collect_tab_ids_from_reader, discover_sockets_in,
-    manifest_target_dirs, validate_chrome_extension_id, validate_manifest, Cli, CliError,
-    CliParseErrorKind, Command, DoctorEnv, MoveIndex, OutputFormat, SyncedCommand, SyncedSource,
+    cmd_install_in, collect_tab_ids_from_reader, discover_sockets_in, manifest_target_dirs,
+    validate_chrome_extension_id, validate_manifest, Cli, CliError, CliParseErrorKind, Command,
+    MoveIndex, OutputFormat, SyncedCommand, SyncedSource,
 };
 use rustab_mediator::detect_browser_from_launch_context;
 use rustab_protocol::{
