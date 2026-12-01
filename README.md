@@ -26,9 +26,11 @@ $ rustab list | grep Reddit | rustab close
 
 ## Architecture
 
-Rustab speaks to browser extensions through native messaging, with a small local mediator between the browser and the CLI. For runtime topology, source layout, identifier format, and maintainer-facing change boundaries, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+```text
+rustab CLI <--Unix socket--> rustab-mediator <--stdio native messaging--> browser extension <--browser tabs/windows APIs--> browser
+```
 
-Treat tab and window IDs as opaque strings. Use the exact values printed by `rustab list` and `rustab windows`; scripts should not parse or synthesize them.
+Each connected browser instance spawns its own `rustab-mediator` process exposing a per-user Unix socket under `/tmp/rustab-{uid}/`. Treat tab and window IDs printed by `rustab list` and `rustab windows` as opaque command tokens; copy them into subsequent commands unchanged.
 
 ## Installation
 
@@ -43,7 +45,7 @@ Add rustab as a flake input:
 }
 ```
 
-The flake exposes the CLI/native-host package and staged browser extension packages.
+The flake exposes the CLI/native-host package (`default`) and staged browser extension packages (`chrome-extension`, `orion-extension`, `firefox-extension`).
 
 #### Brave / Chrome / Chromium
 
@@ -62,7 +64,7 @@ in {
 }
 ```
 
-On Linux, browser wrappers can also load the staged unpacked extension with `--load-extension=${inputs.rustab.packages.${system}.chrome-extension}`. On macOS, load the staged package once from the browser's extensions page, then use `rustab install` for native-host manifests.
+On Linux, browser wrappers can also load the staged unpacked extension with `--load-extension=${inputs.rustab.packages.${system}.chrome-extension}`. On macOS, load the staged package once from the browser's extensions page, then run `rustab install` for native-host manifests.
 
 #### Orion
 
@@ -78,16 +80,9 @@ For managed Chromium/enterprise installs, use the release helper instead of hand
 nix run .#package-chromium-release -- --help
 ```
 
-##### Automated GitHub Releases + Pages
-
-Before pushing the first release tag, set the repository's **Settings → Pages → Source** to **GitHub Actions** and configure signing secrets by following [`docs/PUBLIC_BOUNDARY.md`](docs/PUBLIC_BOUNDARY.md). For a custom GitHub Pages or domain base URL, optionally set the `RUSTAB_CHROMIUM_BASE_URL` repository variable.
-
-A `vX.Y.Z` tag matching the source metadata triggers [`.github/workflows/release.yml`](.github/workflows/release.yml). See [`docs/VALIDATION.md`](docs/VALIDATION.md) for validation and [`docs/PUBLIC_BOUNDARY.md`](docs/PUBLIC_BOUNDARY.md) for public-artifact boundaries and signing-secret rules.
-
 #### Firefox / Zen
 
 ```nix
-# home-manager
 let
   rustab = inputs.rustab.packages.${pkgs.stdenv.hostPlatform.system}.default;
 in
@@ -103,8 +98,6 @@ programs.firefox = {
 cargo build --release
 ./target/release/rustab install
 ```
-
-Then load the browser extension:
 
 For unpacked installs, load a staged extension package rather than a raw per-browser source directory:
 
@@ -142,22 +135,18 @@ rustab clients                                   # show connected browsers, medi
 rustab doctor                                    # diagnose manifests, mediators, and extension support
 ```
 
-`move` and `close` print a `moved N/M` / `closed N/M` receipt plus a per-tab `failed <id>: <error>` line for stale ids (for example, tabs closed concurrently mid-batch). `move --verify` snapshots the inventory around a move, reports tabs that appeared or disappeared, and exits non-zero when a requested tab is missing afterward.
+`move` and `close` print a `moved N/M` / `closed N/M` receipt plus a per-tab `failed <id>: <error>` line for stale IDs (for example, tabs closed concurrently mid-batch). `move --verify` snapshots the inventory around a move, reports tabs that appeared or disappeared, and exits non-zero when a requested tab is missing afterward.
 
 `rustab synced list` is intentionally read-only. Today it supports Orion on macOS and `--archived` is a debugging escape hatch for the newest non-empty backup snapshot.
 
-Tab and window IDs are command tokens, not a public data model. Copy them from `rustab list` or `rustab windows` into later commands unchanged.
-
 ## Development
 
-Repository architecture, validation and release guidance lives under `docs/`; start with `docs/README.md`.
-
-For the canonical toolchain and exact validation modes, see `docs/VALIDATION.md`.
-
-Quick source check:
+Use the Nix dev shell for the canonical toolchain (`nix develop`, or `just --list` inside the shell):
 
 ```sh
-nix develop -c ./scripts/validate fast
+nix develop -c ./scripts/validate fast      # format, version sync, extension JS tests, clippy, nextest
+nix develop -c ./scripts/validate full      # fast + nix flake check
+nix develop -c ./scripts/validate release   # full + signed Firefox XPI parity check
 ```
 
 Release and packaging helpers are exposed as flake apps:
@@ -165,9 +154,14 @@ Release and packaging helpers are exposed as flake apps:
 ```sh
 nix run .#refresh-firefox-xpi
 nix run .#package-chromium-release -- --help
+nix run .#check-version-sync
 ```
 
-Use [`docs/VALIDATION.md`](docs/VALIDATION.md) for validation modes, [`.github/workflows/release.yml`](.github/workflows/release.yml) for automated release flow, and [`docs/PUBLIC_BOUNDARY.md`](docs/PUBLIC_BOUNDARY.md) for generated-artifact and signing-secret rules.
+### Release & Public Boundary
+
+- Never commit signing keys (`*.pem`, `.web-ext-credentials`), store credentials, raw browser profiles, local sync databases, or private PII; the only tracked generated release artifact is `extensions/firefox-signed/rustab@rustab.dev.xpi`.
+- Before tagging, set **Settings → Pages → Source** to **GitHub Actions**, configure repository secrets `WEB_EXT_API_KEY`, `WEB_EXT_API_SECRET`, and `CHROMIUM_EXTENSION_KEY_PEM` (and optionally set the `RUSTAB_CHROMIUM_BASE_URL` repository variable).
+- Pushing a `vX.Y.Z` tag matching `Cargo.toml` and all browser manifests triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to validate, sign/package the Firefox XPI and Chromium CRX, publish GitHub Release assets, and deploy the Chromium update feed to GitHub Pages.
 
 ## License
 
